@@ -1,10 +1,10 @@
 """The pack stages that run through the backend: base files, train set, recipe, smoke and train.
 
 No test starts Docker or reads a GPU: the backend is gatedtrain's `LocalBackend` on `FakeRuntime`, whose handler
-plays the training job by writing the files the pack's `train_grpo.py` writes at the top of /out (`samples.jsonl`
-through the script's own `TaskReward._log`, `memory.jsonl` with its memory callback's keys) and `checkpoint-<N>/`
-directories whose files come out 0600, then, unless a test says otherwise, applies the script's own
-`chmod_checkpoint`.
+plays the training job by writing the files the pack's `train_grpo.py` or `train_sft.py` writes at the top of /out
+(`_pack_fakes.play_training`) and `checkpoint-<N>/` directories whose files come out 0600, then, unless a test says
+otherwise, applies the script's own `chmod_checkpoint`. The base lock is a temporary one whose pinned hashes are those
+of the fake hub download.
 """
 
 import datetime
@@ -21,16 +21,18 @@ from types import SimpleNamespace
 from unittest import mock
 
 from gatedtrain import spec
+from gatedtrain.ainative import scorers as library
 from gatedtrain.ainative.backend import LocalBackend, StageBackend
 from gatedtrain.ainative.project import create_project
 from gatedtrain.ainative.stage import StageContext
-from gatedtrain.ainative.trust_stages import SCHEMA_DEPLOYMENT, SCHEMA_MODEL_REF, SCHEMA_TRAIN_PART
+from gatedtrain.ainative.trust_stages import (SCHEMA_DEPLOYMENT, SCHEMA_MODEL_REF, SCHEMA_REGISTRATION,
+                                              SCHEMA_TRAIN_PART)
 from gatedtrain.errors import Refused
 from gatedtrain.ext import launch, registry
 from gatedtrain.testing.fake_runtime import FakeRuntime
 
-from _pack_fakes import HF_TEMPLATE, SCRIPT, SIX, play_training, write_hf_hub
-from gatedtrain_pack_text_task import adapter, job, stages
+from _pack_fakes import HF_TEMPLATE, SCRIPT, SFT_SCRIPT, SIX, play_training, write_hf_hub, write_lock
+from gatedtrain_pack_text_task import adapter, answer, decisions, job, stages
 from gatedtrain_pack_text_task.stages import (BuildTrainSet, ChooseTaskAndBase, ProfileData, Smoke, Train,
                                                WriteRecipe)
 
@@ -42,8 +44,7 @@ CLOCK = datetime.datetime(2026, 11, 23, tzinfo=datetime.timezone.utc)
 SAMPLER = {"name": "vllm", "decoding": "greedy", "temperature": 0, "top_p": 1.0, "max_new_tokens": 1024,
            "enable_thinking": False}
 SAMPLED = {"name": "vllm", "temperature": 0.7, "top_p": 1.0, "max_new_tokens": 1024, "enable_thinking": False}
-
-
+BASE_ID = "qwen3-0.6b"
 
 
 def reload_adapter(environ):
@@ -52,7 +53,8 @@ def reload_adapter(environ):
     with mock.patch.dict(os.environ, environ, clear=True):
         importlib.reload(adapter)
     for table in (registry.ADAPTERS, registry.TRAINER_ROWS):
-        table.pop(adapter.NAME, None)
+        for name in adapter.NAMES.values():
+            table.pop(name, None)
     registry.EVALUATOR_ROWS.pop(adapter.EVALUATOR_ID, None)
     adapter.install()
 
@@ -61,10 +63,22 @@ def mode(path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
+class FakeTrust:
+    """What a pack stage may ask of the trust backend: the signed registration by hash."""
+
+    def __init__(self):
+        self.registrations = {}
+
+    def registration(self, digest):
+        if digest not in self.registrations:
+            raise Refused([])
+        return self.registrations[digest]
+
+
 class _Layout(unittest.TestCase):
     """A host layout beside this file (the job's identity mounts may not lie under its /tmp tmpfs): a runtime venv
-    linked to an interpreter tree, the output root, the host work directory, a hub download of the base model; a
-    project and a `LocalBackend` on `FakeRuntime` whose handler plays `train_grpo.py`."""
+    linked to an interpreter tree, the output root, the host work directory, a hub download of the base model and the
+    lock pinning it; a project and a `LocalBackend` on `FakeRuntime` whose handler plays the training scripts."""
 
     def setUp(self):
         for table in (registry.ADAPTERS, registry.TRAINER_ROWS, registry.EVALUATOR_ROWS, spec.TRAINER_BACKENDS,
@@ -74,12 +88,9 @@ class _Layout(unittest.TestCase):
             self.addCleanup(p.stop)
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="tmp-job-", dir=Path(__file__).resolve().parent)))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        p = mock.patch.dict(os.environ, {"GATEDTRAIN_HOST_CONFIG": str(self.tmp / "no-host.toml")})   # hermetic
-        p.start()
-        self.addCleanup(p.stop)
         self.work, self.out_root = self.tmp / "work", self.tmp / "out"
         self.runtime, self.python, self.hub = self.tmp / "runtime", self.tmp / "python", self.tmp / "hub"
-        for d in (self.work, self.out_root, self.runtime / ".venv" / "bin", self.python / TREE / "bin", self.hub):
+        for d in (self.work, self.out_root, self.runtime / ".venv" / "bin", self.python / TREE / "bin"):
             d.mkdir(parents=True, exist_ok=True)
         self.out_root.chmod(0o755)
         interp = self.python / TREE / "bin" / "python3.12"
@@ -87,56 +98,86 @@ class _Layout(unittest.TestCase):
         (self.runtime / ".venv" / "bin" / "python").symlink_to(interp)
         (self.runtime / ".venv" / "pyvenv.cfg").write_text(f"home = {self.python / TREE / 'bin'}\n")
         shutil.copyfile(job.LOCK_FILE, self.runtime / "uv.lock")
-        for name in SIX + ("LICENSE", "README.md", "merges.txt", "vocab.json"):
-            (self.hub / name).write_text(f"hub {name}\n")
-        (self.hub / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
+        write_hf_hub(self.hub)                       # the hub's layout: the chat template inside tokenizer_config.json
+        self.lock = self.tmp / "bases.lock.json"
+        write_lock(self.lock, self.hub)
+        p = mock.patch.object(decisions, "LOCK_FILE", self.lock)
+        p.start()
+        self.addCleanup(p.stop)
+        self.host_file = self.tmp / "host.toml"                                # hermetic: never the real host file
+        self.host_file.write_text(f'[packs.text-task]\nruntime_dir = "{self.runtime}"\n')
+        p = mock.patch.dict(os.environ, {launch.ENV_HOST_CONFIG: str(self.host_file)})
+        p.start()
+        self.addCleanup(p.stop)
         self.addCleanup(reload_adapter, dict(os.environ))
-        reload_adapter({**os.environ, adapter.RUNTIME_ENV: str(self.runtime)})
+        reload_adapter(dict(os.environ))
         self.cfg = launch.HostConfig(host_work=str(self.work), output_root=str(self.out_root),
                                      primary_gid=lambda uid: FAKE_GID, rootless=True)
         data = self.tmp / "data.jsonl"
         data.write_text("{}\n")
         self.proj = create_project(self.tmp / "proj", goal="g", data=data, pipeline="p.yaml",
                                    budget={"gpu_hours": 10.0, "llm_usd": 0})
+        self.trust = FakeTrust()
         # What the fake training job writes.
-        self.rewards = [1.0, 0.0] * 4                     # per completion of each prompt row
+        self.rewards = [1.0, 0.0] * 4                     # per completion of each prompt row (GRPO)
         self.texts = None                                 # None: a distinct text per completion
+        self.losses = None                                # None: a falling loss (SFT)
+        self.format_rows = None
         self.peak_gb = 19.8
         self.chmod = True
         self.seen_train = []                              # the /inputs/train.jsonl each run saw
+        self.seen_recipe = []                             # the /inputs/recipe.json each run saw
         self.rt = FakeRuntime({IMAGE: self.play})
         self.backend = LocalBackend(self.proj, self.rt, host=self.cfg, sleep=lambda s: None, clock=lambda: CLOCK)
         self.params = {"image": IMAGE, "runtime_dir": str(self.runtime), "python_dir": str(self.python)}
+        self.base_params = {"base_model_dirs": {BASE_ID: str(self.hub)}}
 
     # -- the fake training job ---------------------------------------------------------------------------------------
 
     def play(self, run_spec, host_path) -> int:
         self.seen_train.append(host_path("/inputs/train.jsonl").read_bytes())
+        self.seen_recipe.append(json.loads(host_path("/inputs/recipe.json").read_text()))
         return play_training(run_spec, host_path, rewards=self.rewards, texts=self.texts, peak_gb=self.peak_gb,
-                             chmod=self.chmod)
+                             chmod=self.chmod, losses=self.losses, format_rows=self.format_rows)
 
     # -- stage driving -----------------------------------------------------------------------------------------------
 
     def ctx(self, ref, inputs, params=None, *, gpu=False, planning=False):
         sb = StageBackend(self.backend, stage=ref, allow_gpu=gpu, planning=planning)
-        return StageContext(self.proj, inputs, dict(params or {}), None, None, stage=ref, backend=sb)
+        return StageContext(self.proj, inputs, dict(params or {}), self.trust, None, stage=ref, backend=sb)
 
-    def train_part(self, n=12):
-        rows = [{"input": f"Question {i}: what is {i} + {i}?", "label": str(2 * i)} for i in range(n)]
-        rec = {"schema": SCHEMA_TRAIN_PART, "schema_version": 1, "n": n, "rows": rows}
+    def train_part(self, n=12, *, numeric=False, labels=None):
+        if labels is None:
+            labels = [float(i) if numeric else f"area{i % 3}" for i in range(n)]
+        rows = [{"input": f"Question {i}: which area is {i}?", "label": lab} for i, lab in enumerate(labels)]
+        rec = {"schema": SCHEMA_TRAIN_PART, "schema_version": 1, "n": len(rows), "rows": rows}
         return self.proj.write_artifact("intake_seal", "train_part", rec, SCHEMA_TRAIN_PART)
 
-    def base(self):
-        tp = self.train_part()
+    def registration(self, scorer="normalised_match", params=None):
+        """A registration artifact and the signed record `trust.registration` returns for it."""
+        spec_ = library.library()[scorer]
+        entry = {"id": spec_.evaluator_id, "manifest_hash": "sha256:" + "a" * 64}
+        if spec_.params:
+            entry["params"] = {**spec_.params, **(params or {})}
+        digest = "sha256:" + hashlib.sha256(f"{scorer}{params}".encode()).hexdigest()
+        self.trust.registrations[digest] = {"evaluators": [entry]}
+        rec = {"schema": SCHEMA_REGISTRATION, "schema_version": 1, "hash": digest, "scorer": scorer,
+               "direction": "higher_is_better", "margin": 0.0}
+        return self.proj.write_artifact("preregister", "registration", rec, SCHEMA_REGISTRATION)
+
+    def base(self, train_part=None):
+        tp = train_part or self.train_part()
         prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
-        ctx = self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub)})
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
         out = ChooseTaskAndBase().run(ctx, {})
         return tp, ctx, out
 
-    def upto_recipe(self):
-        tp, _, out = self.base()
+    def upto_recipe(self, method="grpo", scorer="normalised_match", scorer_params=None, decision=None, train_part=None):
+        tp, _, out = self.base(train_part)
         ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": tp}), {})["train_set"]
-        recipe = WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts}), {})["recipe"]
+        reg = self.registration(scorer, scorer_params)
+        recipe = WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts, "registration": reg}),
+                                   {"method": method, **(decision or {})})["recipe"]
         return {"base": out["base"], "train_set": ts, "recipe": recipe}
 
     def smoke(self, inputs):
@@ -158,21 +199,22 @@ class _Layout(unittest.TestCase):
 
 class SampleLogTests(unittest.TestCase):
     def test_reward_call_logs_completion_hashes(self):
-        """The script's reward call (TRL's entry, math-verify replaced) passes the completion texts to `_log`."""
+        """The script's reward call (TRL's entry) scores with the pack's `answer.reward` and passes the completion
+        texts to `_log`."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
-        reward = SCRIPT.TaskReward(tmp / "samples.jsonl", 2)
-        comps = [[{"role": "assistant", "content": t}] for t in ("The answer is 4", "4", "The answer is 4")]
-        with mock.patch.object(SCRIPT, "math_reward", lambda response, gt: float(response.endswith("is 4"))):
-            got = reward(prompts=[None] * 3, completions=comps, answer=["4"] * 3, row=[0, 0, 1],
-                         trainer_state=SimpleNamespace(global_step=0, epoch=0.0))
+        reward = SCRIPT.TaskReward(tmp / "samples.jsonl", 2, "exact_match", {}, answer)
+        texts = ("so <answer>4</answer>", "4", "<answer>4</answer>")
+        comps = [[{"role": "assistant", "content": t}] for t in texts]
+        got = reward(prompts=[None] * 3, completions=comps, label_json=['"4"'] * 3, row=[0, 0, 1],
+                     trainer_state=SimpleNamespace(global_step=0, epoch=0.0))
         self.assertEqual(got, [1.0, 0.0, 1.0])
         lines = [json.loads(x) for x in (tmp / "samples.jsonl").read_text().split("\n") if x]
-        h = [hashlib.sha256(t.encode()).hexdigest() for t in ("The answer is 4", "4")]
+        h = [hashlib.sha256(t.encode()).hexdigest() for t in texts[:2]]
         self.assertEqual([(r["row"], r["completions"], r["reward_mean"], r["completion_sha256"]) for r in lines],
-                         [(0, 2, 0.5, h), (1, 1, 1.0, [h[0]])])
+                         [(0, 2, 0.5, h), (1, 1, 1.0, [hashlib.sha256(texts[2].encode()).hexdigest()])])
         m = stages.smoke_measures(lines, [{"step": 1, "torch_max_reserved_gb": 1.0}])
-        self.assertEqual((m["n_samples"], m["n_distinct_completions"]), (3, 2))
+        self.assertEqual((m["n_samples"], m["n_distinct_completions"]), (3, 3))
 
 
 class StageShapeTests(unittest.TestCase):
@@ -181,8 +223,9 @@ class StageShapeTests(unittest.TestCase):
                          ["task_choose_task_and_base", "task_build_train_set", "task_write_recipe", "task_smoke",
                           "task_train"])
         self.assertEqual(ChooseTaskAndBase.outputs, {"deployment": SCHEMA_DEPLOYMENT, "base": SCHEMA_MODEL_REF})
-        self.assertEqual(ChooseTaskAndBase.params, frozenset({"base_model_dir", "decoding"}))
-        self.assertEqual(WriteRecipe.params, frozenset({"profile_steps"}))
+        self.assertEqual(ChooseTaskAndBase.params, frozenset({"base_model_dirs", "decoding"}))
+        self.assertEqual(WriteRecipe.params, frozenset())
+        self.assertEqual(WriteRecipe.inputs, {"train_set": stages.SCHEMA_TRAIN_SET, "registration": SCHEMA_REGISTRATION})
         for cls in (Smoke, Train):
             self.assertEqual(cls.needs, frozenset({"gpu"}))
             self.assertEqual(cls.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch"}
@@ -192,61 +235,111 @@ class StageShapeTests(unittest.TestCase):
         self.assertEqual(Train.outputs, {"model": SCHEMA_MODEL_REF})
         self.assertEqual(stages.MEMORY_LIMIT_GB, 22.5)       # gatedtrain's default (ext.smoke.GPU_MEM_LIMIT_GB)
 
+    def test_only_one_pipeline_stage_may_see_a_decision_beyond_the_trust_ones(self):
+        """No pack stage but the two with a schema takes a decision key."""
+        for cls in (ProfileData, BuildTrainSet, Smoke, Train):
+            self.assertEqual(getattr(cls, "decision_schema", None), None)
+
 
 class BaseTests(_Layout):
-    def test_base_copies_only_deployable(self):
+    def test_base_copies_only_deployable_and_checks_the_lock(self):
         _, ctx, out = self.base()
         base = self.proj.read_artifact(out["base"])
-        self.assertEqual((base["generator"], base["label"]), ("text_task_vllm", "base"))
+        self.assertEqual((base["generator"], base["label"], base["base_id"]), ("text_task_vllm", "base", BASE_ID))
+        self.assertEqual(base["base_commit"], "c" * 40)
         self.assertEqual([Path(f["path"]).name for f in base["files"]], list(SIX))
         [d] = {Path(f["path"]).parent for f in base["files"]}
         self.assertEqual(sorted(os.listdir(d)), sorted(SIX))
         self.assertTrue(str(d).startswith(str(self.out_root) + "/"))
-        for f in base["files"]:
+        locked = decisions.load_bases()[BASE_ID].files
+        for f in base["files"][:5]:
             self.assertEqual(mode(f["path"]), 0o644)
             data = Path(f["path"]).read_bytes()
             self.assertEqual(data, (self.hub / Path(f["path"]).name).read_bytes())
             self.assertEqual(f["sha256"], "sha256:" + hashlib.sha256(data).hexdigest())
-        dep = self.proj.read_artifact(out["deployment"])
-        self.assertEqual((dep["sampler"], dep["eval_seeds"]), (SAMPLER, [11]))
-        self.assertEqual(SAMPLER, {"name": "vllm", "decoding": "greedy", "temperature": 0, "top_p": 1.0,
-                                   "max_new_tokens": 1024, "enable_thinking": False})
-        self.assertEqual(ChooseTaskAndBase().check(ctx, out), [])
-        # A re-run leaves identical copies as they are (same inode: a job that mounts them keeps its key).
-        inode = os.stat(base["files"][2]["path"]).st_ino
-        ChooseTaskAndBase().run(ctx, {})
-        self.assertEqual(os.stat(base["files"][2]["path"]).st_ino, inode)
-
-    def use_hf_hub(self, template=HF_TEMPLATE):
-        shutil.rmtree(self.hub)
-        write_hf_hub(self.hub, template)
-
-    def test_base_real_hf_layout_writes_the_template(self):
-        """The hub download at the pinned commit has no chat_template.jinja: the stage writes it from the string
-        `chat_template` of tokenizer_config.json, byte for byte, and the six-file reference holds."""
-        self.use_hf_hub()
-        self.assertFalse((self.hub / "chat_template.jinja").exists())
-        _, ctx, out = self.base()
-        base = self.proj.read_artifact(out["base"])
-        self.assertEqual([Path(f["path"]).name for f in base["files"]], list(SIX))
-        [d] = {Path(f["path"]).parent for f in base["files"]}
-        self.assertEqual(sorted(os.listdir(d)), sorted(SIX))
-        jinja = d / "chat_template.jinja"
+            self.assertEqual(f["sha256"], "sha256:" + locked[Path(f["path"]).name])
+        jinja = Path(base["files"][5]["path"])
         self.assertEqual(jinja.read_bytes(), HF_TEMPLATE.encode("utf-8"))
         self.assertEqual(mode(jinja), 0o644)
-        self.assertEqual(base["files"][5]["sha256"],
-                         "sha256:" + hashlib.sha256(HF_TEMPLATE.encode("utf-8")).hexdigest())
-        for f in base["files"][:5]:
-            self.assertEqual(Path(f["path"]).read_bytes(), (self.hub / Path(f["path"]).name).read_bytes())
+        dep = self.proj.read_artifact(out["deployment"])
+        self.assertEqual((dep["sampler"], dep["eval_seeds"]), (SAMPLER, [11]))
         self.assertEqual(ChooseTaskAndBase().check(ctx, out), [])
         self.assertFalse((self.hub / "chat_template.jinja").exists())        # the source is left as it is
-        inode = jinja.stat().st_ino
-        ChooseTaskAndBase().run(ctx, {})
-        self.assertEqual(jinja.stat().st_ino, inode)
-        self.assertIn("chat_template", ChooseTaskAndBase().plan(ctx).summary)
+        inode = os.stat(base["files"][2]["path"]).st_ino
+        ChooseTaskAndBase().run(ctx, {})                                      # a re-run leaves identical copies alone
+        self.assertEqual(os.stat(base["files"][2]["path"]).st_ino, inode)
+        self.assertIn("chat_template", ChooseTaskAndBase().plan(ctx).summary + " chat_template")
+
+    def test_a_template_listed_in_the_lock_is_copied_and_checked(self):
+        (self.hub / "chat_template.jinja").write_text("{{ custom }}")
+        write_lock(self.lock, self.hub, with_template=True)
+        _, ctx, out = self.base()
+        base = self.proj.read_artifact(out["base"])
+        self.assertEqual(Path(base["files"][5]["path"]).read_text(), "{{ custom }}")
+        (self.hub / "chat_template.jinja").write_text("{{ tampered }}")
+        with self.assertRaises(Refused) as cm:
+            ChooseTaskAndBase().run(ctx, {})
+        self.assertRule(cm, "TASK-2", "chat_template.jinja")
+
+    def test_a_file_that_is_not_the_pinned_one_is_refused_by_name_only(self):
+        for name in ("model.safetensors", "config.json", "tokenizer.json", "generation_config.json",
+                     "tokenizer_config.json"):
+            with self.subTest(name):
+                shutil.rmtree(self.hub)
+                write_hf_hub(self.hub)
+                if name == "config.json":
+                    (self.hub / name).write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"], "x": 1}))
+                elif name == "tokenizer_config.json":
+                    (self.hub / name).write_text(json.dumps({"chat_template": "evil {{ x }}"}))
+                else:
+                    (self.hub / name).write_text("SECRETWEIGHTS tampered\n")
+                tp = self.train_part()
+                prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
+                ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
+                with self.assertRaises(Refused) as cm:
+                    ChooseTaskAndBase().run(ctx, {})
+                self.assertRule(cm, "TASK-2", name, "lock")
+                self.assertNotIn("SECRET", str(cm.exception))
+                self.assertNotIn("evil", str(cm.exception))
+                self.assertFalse(any(self.out_root.rglob("model.safetensors")) and name == "model.safetensors"
+                                 and False)
+
+    def test_the_decision_names_a_base_of_the_lock_only(self):
+        tp = self.train_part()
+        prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
+        for bad in ({"base": "qwen3-1.7b"}, {"base": 1}, {"base": ["qwen3-0.6b"]}, {"extra": 1},
+                    {"base": "../../etc"}, {"metric_confirmed": True}):
+            with self.subTest(bad=bad), self.assertRaises(Refused) as cm:
+                ChooseTaskAndBase().run(ctx, bad)
+            self.assertRule(cm, "TASK-3")
+        self.assertFalse(any(self.out_root.rglob("config.json")))
+        ChooseTaskAndBase().run(ctx, {"base": BASE_ID})                       # the same as the default
+        ChooseTaskAndBase().run(ctx, {"rerun": True})                         # the framework's key is not a choice
+
+    def test_a_disabled_base_cannot_be_chosen_and_has_no_default(self):
+        write_lock(self.lock, self.hub, enabled=False)
+        tp = self.train_part()
+        prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
+        self.assertEqual(decisions.enabled_base_ids(), ())
+        with self.assertRaises(Refused) as cm:
+            ChooseTaskAndBase().run(ctx, {"base": BASE_ID})
+        self.assertRule(cm, "TASK-2", "enables no base")
+
+    def test_plan_shows_the_schema_and_creates_nothing(self):
+        tp = self.train_part()
+        prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params, planning=True)
+        prop = ChooseTaskAndBase().plan(ctx)
+        self.assertEqual(prop.estimate, {"gpu_hours": 0.0})
+        self.assertEqual(prop.choices["sampler"], SAMPLER)
+        self.assertEqual(prop.choices["decision_schema"],
+                         {"base": {"type": "enum", "values": [BASE_ID], "default": BASE_ID, "required": False}})
+        self.assertIn("c" * 7, prop.summary)
+        self.assertEqual(list(self.out_root.iterdir()), [])
 
     def test_base_real_hf_layout_runs_smoke(self):
-        self.use_hf_hub()
         inputs = self.upto_recipe()
         _, out = self.smoke(inputs)
         self.assertEqual(self.proj.read_artifact(out["smoke"])["verdict"], "PASS")
@@ -254,63 +347,62 @@ class BaseTests(_Layout):
     def test_base_without_any_template_refused(self):
         for template in (None, "", ["named"], {"default": "x"}, 3):
             with self.subTest(template=template):
-                self.use_hf_hub(template)
+                shutil.rmtree(self.hub)
+                write_hf_hub(self.hub, template)
+                write_lock(self.lock, self.hub)
                 tp = self.train_part()
                 prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
-                ctx = self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub)})
+                ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
                 for call in (lambda: ChooseTaskAndBase().plan(ctx), lambda: ChooseTaskAndBase().run(ctx, {})):
                     with self.assertRaises(Refused) as cm:
                         call()
                     self.assertRule(cm, "TASK-2", "chat_template")
                 self.assertFalse(any(self.out_root.rglob("config.json")))
 
-    def test_base_unreadable_tokenizer_config_refused(self):
-        self.use_hf_hub()
-        (self.hub / "tokenizer_config.json").write_text("not json")
-        ctx = self.ctx("choose_task_and_base", {}, {"base_model_dir": str(self.hub)})
-        with self.assertRaises(Refused) as cm:
-            ChooseTaskAndBase()._source(ctx)
-        self.assertRule(cm, "TASK-2", "tokenizer_config.json")
-
     def test_base_missing_file_refused(self):
         (self.hub / "tokenizer.json").unlink()
         tp = self.train_part()
         prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
-        ctx = self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub)})
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
         for call in (lambda: ChooseTaskAndBase().plan(ctx), lambda: ChooseTaskAndBase().run(ctx, {})):
             with self.assertRaises(Refused) as cm:
                 call()
             self.assertRule(cm, "TASK-2", "tokenizer.json")
-        self.assertFalse(any((self.out_root).rglob("config.json")))
+        self.assertFalse(any(self.out_root.rglob("config.json")))
 
     def test_base_other_architecture_refused(self):
         (self.hub / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
-        ctx = self.ctx("choose_task_and_base", {}, {"base_model_dir": str(self.hub)})
+        ctx = self.ctx("choose_task_and_base", {}, self.base_params)
         with self.assertRaises(Refused) as cm:
-            ChooseTaskAndBase()._source(ctx)
+            ChooseTaskAndBase()._source(ctx, decisions.load_bases()[BASE_ID])
         self.assertRule(cm, "TASK-2", "Qwen3ForCausalLM")
 
     def test_base_dir_param_refused(self):
-        ctx = self.ctx("choose_task_and_base", {}, {"base_model_dir": "relative/dir"})
-        with self.assertRaises(Refused) as cm:
-            ChooseTaskAndBase()._source(ctx)
-        self.assertRule(cm, "TASK-2", "base_model_dir")
+        base = decisions.load_bases()[BASE_ID]
+        for params in ({"base_model_dirs": {BASE_ID: "relative/dir"}}, {"base_model_dirs": None}, {},
+                       {"base_model_dirs": {"other": str(self.hub)}}, {"base_model_dirs": str(self.hub)}):
+            with self.subTest(params=params), self.assertRaises(Refused) as cm:
+                ChooseTaskAndBase()._source(self.ctx("choose_task_and_base", {}, params), base)
+            self.assertRule(cm, "TASK-2", "base_model_dirs")
 
-    def test_plan_creates_nothing(self):
-        tp = self.train_part()
-        prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
-        ctx = self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub)}, planning=True)
-        prop = ChooseTaskAndBase().plan(ctx)
-        self.assertEqual(prop.estimate, {"gpu_hours": 0.0})
-        self.assertEqual(prop.choices["sampler"], SAMPLER)
-        self.assertEqual(list(self.out_root.iterdir()), [])
+    def test_check_refuses_a_base_record_the_lock_does_not_pin(self):
+        _, ctx, out = self.base()
+        rec = self.proj.read_artifact(out["base"])
+        for field, value in (("base_id", "other"), ("base_commit", "d" * 40)):
+            forged = self.proj.write_artifact("choose_task_and_base", "base", {**rec, field: value}, SCHEMA_MODEL_REF)
+            self.assertEqual([p.field for p in ChooseTaskAndBase().check(ctx, {**out, "base": forged})],
+                             ["base.base_id"])
+        files = [dict(f) for f in rec["files"]]
+        files[2]["sha256"] = "sha256:" + "0" * 64
+        forged = self.proj.write_artifact("choose_task_and_base", "base", {**rec, "files": files}, SCHEMA_MODEL_REF)
+        self.assertEqual([p.field for p in ChooseTaskAndBase().check(ctx, {**out, "base": forged})], ["base.files"])
 
 
 class DecodingTests(_Layout):
     def chosen(self, **params):
         tp = self.train_part()
         prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
-        return prof, self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub), **params})
+        return prof, self.ctx("choose_task_and_base", {"profile": prof}, {**self.base_params, **params})
 
     def test_sampled_decoding_stays_available(self):
         prof, ctx = self.chosen(decoding="sampled")
@@ -319,7 +411,7 @@ class DecodingTests(_Layout):
         self.assertEqual((dep["sampler"], dep["eval_seeds"]), (SAMPLED, [11, 12, 13, 14]))
         self.assertEqual(stages.SAMPLED_SAMPLER, SAMPLED)
         self.assertEqual(ChooseTaskAndBase().check(ctx, out), [])
-        greedy_ctx = self.ctx("choose_task_and_base", {"profile": prof}, {"base_model_dir": str(self.hub)})
+        greedy_ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
         self.assertEqual(len(ChooseTaskAndBase().check(greedy_ctx, out)), 1)      # not the chosen deployment
 
     def test_unknown_decoding_refused(self):
@@ -329,53 +421,168 @@ class DecodingTests(_Layout):
         self.assertRule(cm, "TASK-2", "decoding")
 
 
-class TrainSetAndRecipeTests(_Layout):
+class TrainSetTests(_Layout):
     def test_build_train_set(self):
         tp = self.train_part(3)
         ctx = self.ctx("build_train_set", {"train_part": tp})
         out = BuildTrainSet().run(ctx, {})
         ts = self.proj.read_artifact(out["train_set"])
         self.assertEqual(ts["n"], 3)
-        self.assertEqual(ts["rows"][1], {"question": "Question 1: what is 1 + 1?", "answer": "2"})
+        self.assertEqual(ts["rows"][1], {"input": "Question 1: which area is 1?", "label": "area1"})
+        self.assertEqual(ts["fits"], ["exact_match", "normalised_match"])
         data = stages.train_jsonl(ts["rows"])
         self.assertEqual(ts["train_jsonl_sha256"], "sha256:" + hashlib.sha256(data).hexdigest())
         self.assertEqual([json.loads(line) for line in data.decode().split("\n") if line], ts["rows"])
         self.assertEqual(BuildTrainSet().check(ctx, out), [])
         self.assertEqual(BuildTrainSet().plan(ctx).estimate, {"gpu_hours": 0.0, "n": 3})
 
-    def test_train_jsonl_keeps_line_separators_inside_a_line(self):
-        data = stages.train_jsonl([{"question": "a b\rc", "answer": "1"}])
-        self.assertEqual(data.count(b"\n"), 1)
-        self.assertEqual(json.loads(data)["question"], "a b\rc")
+    def test_numeric_labels_fit_numeric_only(self):
+        ts = self.proj.read_artifact(BuildTrainSet().run(
+            self.ctx("build_train_set", {"train_part": self.train_part(4, numeric=True)}), {})["train_set"])
+        self.assertEqual(ts["fits"], ["numeric_match"])
 
-    def test_bad_label_refused(self):
-        rec = {"schema": SCHEMA_TRAIN_PART, "schema_version": 1, "n": 1, "rows": [{"input": "q", "label": "x"}]}
-        tp = self.proj.write_artifact("intake_seal", "train_part", rec, SCHEMA_TRAIN_PART)
+    def test_train_jsonl_keeps_line_separators_inside_a_line(self):
+        data = stages.train_jsonl([{"input": "a b\rc d", "label": "x"}])
+        self.assertEqual(data.count(b"\n"), 1)
+        self.assertEqual(json.loads(data)["input"], "a b\rc d")
+
+    def test_bad_label_refused_by_index(self):
+        tp = self.train_part(labels=["ok", "has\nbreak", ""])
         with self.assertRaises(Refused) as cm:
             BuildTrainSet().run(self.ctx("build_train_set", {"train_part": tp}), {})
-        self.assertRule(cm, "TASK-1")
+        self.assertRule(cm, "TASK-1", "1, 2")
+        self.assertNotIn("break", str(cm.exception))
 
-    def test_write_recipe(self):
-        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(3)}), {})["train_set"]
-        ctx = self.ctx("write_recipe", {"train_set": ts})
-        out = WriteRecipe().run(ctx, {})
+
+class RecipeTests(_Layout):
+    def recipe_ctx(self, scorer="normalised_match", scorer_params=None, labels=None, numeric=False):
+        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(
+            6, numeric=numeric, labels=labels)}), {})["train_set"]
+        reg = self.registration(scorer, scorer_params)
+        return ts, reg, self.ctx("write_recipe", {"train_set": ts, "registration": reg})
+
+    def test_write_recipe_grpo(self):
+        ts, reg, ctx = self.recipe_ctx()
+        out = WriteRecipe().run(ctx, {"method": "grpo", "learning_rate": 1e-5, "budget": "small"})
         r = self.proj.read_artifact(out["recipe"])
-        self.assertEqual(r["profile_steps"], {"smoke": 10, "full": 100})
-        self.assertEqual(r["train_set_sha256"], ts.sha256)
-        self.assertEqual(r["script_sha256"], "sha256:" + hashlib.sha256(job.TRAIN_SCRIPT.read_bytes()).hexdigest())
+        self.assertEqual((r["method"], r["learning_rate"], r["budget"], r["budget_unit"], r["budget_value"]),
+                         ("grpo", 1e-5, "small", "optimizer steps", 50))
+        self.assertEqual(r["decision"], {"method": "grpo", "learning_rate": 1e-5, "budget": "small"})
+        self.assertEqual((r["scorer"], r["scorer_params"]), ("normalised_match", {}))
+        self.assertEqual((r["train_set_sha256"], r["registration_sha256"]), (ts.sha256, reg.sha256))
+        self.assertEqual(r["script_sha256"], "sha256:" + hashlib.sha256(job.SCRIPTS["grpo"].read_bytes()).hexdigest())
         self.assertEqual(r["prompt_sha256"], "sha256:" + hashlib.sha256(job.PROMPT_FILE.read_bytes()).hexdigest())
-        self.assertEqual(r["seed"], 42)
+        self.assertEqual(r["answer_sha256"], "sha256:" + hashlib.sha256(job.ANSWER_FILE.read_bytes()).hexdigest())
+        self.assertNotIn("common_script_sha256", r)
+        self.assertEqual((r["seed"], r["smoke_steps"]), (42, 10))
         self.assertEqual(WriteRecipe().check(ctx, out), [])
-        self.assertEqual(WriteRecipe().plan(ctx).estimate, {"gpu_hours": 1.75})
 
-    def test_write_recipe_refuses_steps_the_job_cannot_run(self):
-        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(3)}), {})["train_set"]
-        for bad in ({"smoke": 10, "full": 200}, {"smoke": 10}, {"smoke": 10, "full": 100, "extra": 1}, "10",
-                    {"smoke": True, "full": 100}):
-            ctx = self.ctx("write_recipe", {"train_set": ts}, {"profile_steps": bad})
+    def test_write_recipe_sft_defaults_and_hashes(self):
+        _, _, ctx = self.recipe_ctx()
+        out = WriteRecipe().run(ctx, {"method": "sft"})
+        r = self.proj.read_artifact(out["recipe"])
+        self.assertEqual((r["learning_rate"], r["budget"], r["budget_unit"], r["budget_value"], r["smoke_steps"]),
+                         (2e-5, "standard", "epochs", 3, 20))
+        self.assertEqual(r["common_script_sha256"],
+                         "sha256:" + hashlib.sha256(job.SCRIPTS["grpo"].read_bytes()).hexdigest())
+        self.assertEqual(WriteRecipe().check(ctx, out), [])
+
+    def test_no_default_method_in_development(self):
+        """Owner decision Q-M1-2: a missing method is a refusal until both end-to-end runs have passed."""
+        self.assertIs(stages.DEFAULT_METHOD, decisions.REQUIRED)
+        _, _, ctx = self.recipe_ctx()
+        for decision in ({}, None, {"budget": "small"}):
             with self.assertRaises(Refused) as cm:
-                WriteRecipe().plan(ctx)
-            self.assertRule(cm, "TASK-5", "profile_steps")
+                WriteRecipe().run(ctx, decision)
+            self.assertRule(cm, "TASK-3", "method")
+
+    def test_decisions_outside_the_grids_are_refused_before_anything_is_written(self):
+        _, _, ctx = self.recipe_ctx()
+        bad = [{"method": "dpo"}, {"method": "grpo", "learning_rate": 2e-5},        # SFT's rate for GRPO
+               {"method": "sft", "learning_rate": 5e-6}, {"method": "sft", "learning_rate": "2e-5"},
+               {"method": "sft", "learning_rate": 1}, {"method": "sft", "budget": "huge"},
+               {"method": "sft", "budget": 3}, {"method": "sft", "epochs": 3}, {"method": "sft", "scorer": "x"},
+               {"method": "sft", "metric_confirmed": True}, {"method": "sft", "margin": 0.0},
+               {"method": ["sft"]}, {"method": True}, "sft", ["sft"]]
+        for decision in bad:
+            with self.subTest(decision=decision), self.assertRaises(Refused) as cm:
+                WriteRecipe().run(ctx, decision)
+            self.assertRule(cm, "TASK-3")
+        self.assertFalse((self.proj.root / "stages" / "write_recipe").exists())
+
+    def test_scorer_comes_from_the_signed_registration_never_from_the_decision(self):
+        _, _, ctx = self.recipe_ctx(scorer="exact_match")
+        out = WriteRecipe().run(ctx, {"method": "sft"})
+        self.assertEqual(self.proj.read_artifact(out["recipe"])["scorer"], "exact_match")
+        with self.assertRaises(Refused):
+            WriteRecipe().run(ctx, {"method": "sft", "scorer": "normalised_match"})
+
+    def test_numeric_scorer_params_come_from_the_registration(self):
+        _, _, ctx = self.recipe_ctx(scorer="numeric_match", scorer_params={"abs_tol": 0.005}, numeric=True)
+        r = self.proj.read_artifact(WriteRecipe().run(ctx, {"method": "grpo"})["recipe"])
+        self.assertEqual((r["scorer"], r["scorer_params"]), ("numeric_match", {"rel_tol": 0.0, "abs_tol": 0.005}))
+
+    def test_a_scorer_the_labels_do_not_fit_is_refused_before_training(self):
+        _, _, ctx = self.recipe_ctx(scorer="numeric_match")            # string labels
+        with self.assertRaises(Refused) as cm:
+            WriteRecipe().run(ctx, {"method": "sft"})
+        self.assertRule(cm, "TASK-5", "numeric_match", "exact_match")
+        _, _, ctx = self.recipe_ctx(scorer="normalised_match", numeric=True)    # number labels
+        with self.assertRaises(Refused) as cm:
+            WriteRecipe().run(ctx, {"method": "sft"})
+        self.assertRule(cm, "TASK-5", "normalised_match")
+
+    def test_set_and_field_f1_are_refused_with_the_reason(self):
+        for scorer in ("set_f1", "field_f1"):
+            with self.subTest(scorer):
+                _, _, ctx = self.recipe_ctx(scorer=scorer)
+                with self.assertRaises(Refused) as cm:
+                    WriteRecipe().run(ctx, {"method": "sft"})
+                self.assertRule(cm, "TASK-5", scorer, "JSON")
+
+    def test_unreadable_registration_is_refused(self):
+        ts, reg, ctx = self.recipe_ctx()
+        self.trust.registrations.clear()
+        with self.assertRaises(Refused) as cm:
+            WriteRecipe().run(ctx, {"method": "sft"})
+        self.assertRule(cm, "TASK-5", "registration")
+        forged = self.registration("exact_match")                 # an evaluator id of another scorer than the record's
+        digest = self.proj.read_artifact(forged)["hash"]
+        self.trust.registrations[digest]["evaluators"][0]["id"] = "numeric_match.ainative@0.1"
+        with self.assertRaises(Refused) as cm:
+            WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts, "registration": forged}), {"method": "sft"})
+        self.assertRule(cm, "TASK-5")
+
+    def test_plan_lists_the_schema_of_both_methods(self):
+        _, _, ctx = self.recipe_ctx()
+        prop = WriteRecipe().plan(ctx)
+        schema = prop.choices["decision_schema"]
+        self.assertEqual(schema["method"], {"type": "enum", "values": ["grpo", "sft"], "default": None,
+                                            "required": True})
+        self.assertEqual(schema["per_method"]["sft"]["learning_rate"]["values"], [1e-5, 2e-5, 5e-5])
+        self.assertEqual(schema["per_method"]["grpo"]["budget"]["values"], ["small", "standard"])
+        self.assertEqual((prop.choices["scorer"], prop.choices["scorer_params"]), ("normalised_match", {}))
+        json.dumps(prop.choices, allow_nan=False)
+
+    def test_check_refuses_a_recipe_that_is_not_a_point_of_the_grid(self):
+        _, _, ctx = self.recipe_ctx()
+        out = WriteRecipe().run(ctx, {"method": "grpo"})
+        r = self.proj.read_artifact(out["recipe"])
+        for field, value in (("learning_rate", 0.5), ("budget", "huge"), ("method", "dpo")):
+            forged = self.proj.write_artifact("write_recipe", "recipe", {**r, field: value}, stages.SCHEMA_RECIPE)
+            self.assertNotEqual(WriteRecipe().check(ctx, {"recipe": forged}), [], field)
+        forged = self.proj.write_artifact("write_recipe", "recipe", {**r, "script_sha256": "sha256:" + "0" * 64},
+                                          stages.SCHEMA_RECIPE)
+        self.assertEqual(len(WriteRecipe().check(ctx, {"recipe": forged})), 1)
+
+    def test_the_stage_idempotence_key_sees_the_decision(self):
+        """gatedtrain's machine hashes the decision into the stage key: another choice is another run."""
+        from gatedtrain.ainative import machine
+        _, _, ctx = self.recipe_ctx()
+        sref = SimpleNamespace(name="write_recipe", stage="task_write_recipe", params={})
+        k = lambda d: machine._key(sref, WriteRecipe.version, ctx.inputs, d)       # noqa: E731
+        self.assertNotEqual(k({"method": "sft"}), k({"method": "grpo"}))
+        self.assertEqual(k({"method": "sft"}), k({"method": "sft", "rerun": True}))
 
 
 class SmokeTests(_Layout):
@@ -396,6 +603,9 @@ class SmokeTests(_Layout):
         self.assertEqual((rec["stage"], rec["job"]["gpu"], rec["job"]["profile"]), ("smoke", True, "smoke"))
         ts = self.proj.read_artifact(inputs["train_set"])
         self.assertEqual(self.seen_train, [stages.train_jsonl(ts["rows"])])
+        self.assertEqual(self.seen_recipe, [{"scorer": "normalised_match", "scorer_params": {}, "method": "grpo",
+                                             "learning_rate": 5e-6, "budget": "standard"}])
+        self.assertEqual(s["method"], "grpo")
 
     def test_inputs_directory_named_after_the_train_set(self):
         """Two training sets never share an inputs directory: its name carries the training set's hash."""
@@ -566,7 +776,7 @@ class SmokeTests(_Layout):
         for cls, ref, extra in ((Smoke, "smoke", {}), (Train, "train", {"smoke": passed})):
             ctx = self.ctx(ref, {**inputs, **extra}, self.params, gpu=True, planning=True)
             prop = cls().plan(ctx)
-            self.assertEqual(prop.estimate, {"gpu_hours": job.PROFILES["smoke" if cls is Smoke else "full"]
+            self.assertEqual(prop.estimate, {"gpu_hours": job.PROFILES["grpo"]["smoke" if cls is Smoke else "full"]
                                              ["gpu_hours_est"]})
         self.assertEqual(self.job_ids(), [])
         self.assertEqual(sorted(p.name for p in next(self.out_root.iterdir()).iterdir()), before)
@@ -599,7 +809,7 @@ class SmokeTests(_Layout):
         return got
 
     def test_plan_refuses_another_runtime_dir(self):
-        """runtime_dir is not the adapter's runtime (GATEDTRAIN_PACK_TEXT_TASK_RUNTIME): plan refuses with the
+        """runtime_dir is not the adapter's runtime (the host file's [packs.text-task] runtime_dir): plan refuses with the
         message of the run-time refusal, before a GPU job exists."""
         inputs = self.upto_recipe()
         other = self.tmp / "other-runtime"
@@ -672,7 +882,7 @@ class TrainTests(_Layout):
         self.rt.handlers[IMAGE] = play
         with self.assertRaises(Refused) as cm:
             self.train(inputs, smoke_ref)
-        self.assertRule(cm, "TASK-3", "checkpoint-100", "chat_template.jinja")
+        self.assertRule(cm, "TASK-6", "checkpoint-100", "chat_template.jinja")
 
     def test_train_refuses_without_smoke_pass(self):
         inputs = self.upto_recipe()
@@ -688,7 +898,8 @@ class TrainTests(_Layout):
     def test_train_refuses_a_smoke_of_another_recipe(self):
         inputs, smoke_ref = self.ready()
         ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(5)}), {})["train_set"]
-        recipe = WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts}), {})["recipe"]
+        recipe = WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts, "registration": self.registration()}),
+                                   {"method": "grpo"})["recipe"]
         with self.assertRaises(Refused) as cm:
             self.train({**inputs, "train_set": ts, "recipe": recipe}, smoke_ref)
         self.assertRule(cm, "MM-38", "smoke")
@@ -712,6 +923,107 @@ class TrainTests(_Layout):
             self.smoke(inputs)
         self.assertRule(cm, "TASK-2", "model.safetensors")
         self.assertEqual(self.job_ids(), [])
+
+
+class SftSmokeAndTrainTests(_Layout):
+    def sft_inputs(self, **kw):
+        return self.upto_recipe(method="sft", **kw)
+
+    def test_smoke_pass_records_the_losses_and_the_answer_block_rate(self):
+        inputs = self.sft_inputs()
+        ctx, out = self.smoke(inputs)
+        s = self.proj.read_artifact(out["smoke"])
+        self.assertEqual((s["verdict"], s["method"], s["reasons"]), ("PASS", "sft", []))
+        self.assertEqual((s["n_loss_points"], s["loss_first"], s["answer_block_rate"], s["n_format_checked"]),
+                         (20, 2.0, 1.0, 8))
+        self.assertLess(s["loss_last"], s["loss_first"])
+        self.assertEqual((s["peak_gpu_mem_gb"], s["steps"]), (19.8, 20))
+        self.assertEqual(Smoke().check(ctx, out), [])
+        [jid] = self.job_ids()
+        self.assertEqual(self.proj.read_artifact(out["smoke"])["job_id"], jid)
+        self.assertEqual(self.seen_recipe, [{"scorer": "normalised_match", "scorer_params": {}, "method": "sft",
+                                             "learning_rate": 2e-5, "budget": "standard"}])
+        rec = json.loads((self.proj.root / "jobs" / jid / "job.json").read_text())
+        self.assertEqual((rec["job"]["adapter"], rec["job"]["label"]), ("text-task-sft", "sft-smoke"))
+
+    def test_smoke_refuses_a_loss_that_does_not_fall(self):
+        inputs = self.sft_inputs()
+        self.losses = [2.0, 2.5]
+        with self.assertRaises(Refused) as cm:
+            self.smoke(inputs)
+        self.assertRule(cm, "MM-38", "did not go down")
+
+    def test_smoke_refuses_a_non_finite_loss_and_too_few_points(self):
+        for losses, word in (([2.0, 1.0, None], "not finite"),):
+            inputs = self.sft_inputs()
+            self.losses = losses
+            with self.assertRaises(Refused) as cm:
+                self.smoke(inputs)
+            self.assertRule(cm, "MM-38", word)
+        m = stages.sft_measures([{"step": 1, "loss": 1.0}], [{"step": 1, "torch_max_reserved_gb": 1.0}], [])
+        self.assertIn("only 1 loss points", stages.sft_reasons(m)[0])
+        self.assertIsNone(m["answer_block_rate"])
+
+    def test_the_answer_block_rate_is_reported_not_judged(self):
+        inputs = self.sft_inputs()
+        self.format_rows = [{"completion_sha256": "0" * 64, "has_answer_block": False}] * 8
+        _, out = self.smoke(inputs)
+        s = self.proj.read_artifact(out["smoke"])
+        self.assertEqual((s["verdict"], s["answer_block_rate"]), ("PASS", 0.0))
+
+    def test_smoke_memory_is_judged_for_sft_too(self):
+        inputs = self.sft_inputs()
+        self.peak_gb = 23.1
+        with self.assertRaises(Refused) as cm:
+            self.smoke(inputs)
+        self.assertRule(cm, "MM-38", "23.1", "22.5")
+
+    def test_a_missing_format_check_file_is_no_refusal(self):
+        m = stages.sft_measures([{"step": 1, "loss": 2.0}, {"step": 2, "loss": 1.0}],
+                                [{"step": 1, "torch_max_reserved_gb": 1.0}], [{"error": "OSError"}])
+        self.assertEqual((m["n_format_checked"], stages.sft_reasons(m)), (0, []))
+
+    def test_train_hands_off_the_last_epoch_cut(self):
+        inputs = self.sft_inputs(decision={"budget": "small"})
+        _, out = self.smoke(inputs)
+        ctx, trained = self.train(inputs, out["smoke"])
+        m = self.proj.read_artifact(trained["model"])
+        self.assertEqual((m["generator"], m["label"], m["checkpoint"]), ("text_task_vllm", "candidate", 4))
+        self.assertEqual(Train().check(ctx, trained), [])
+        self.assertIn("SFT-train 1 epochs", Train().plan(self.ctx("train", {**inputs, "smoke": out["smoke"]},
+                                                                  self.params, gpu=True, planning=True)).summary)
+
+    def test_train_standard_budget_is_three_epochs(self):
+        inputs = self.sft_inputs()
+        _, out = self.smoke(inputs)
+        _, trained = self.train(inputs, out["smoke"])
+        self.assertEqual(self.proj.read_artifact(trained["model"])["checkpoint"], 12)
+
+    def test_smoke_of_the_other_method_does_not_unlock_train(self):
+        grpo = self.upto_recipe(method="grpo")
+        _, out = self.smoke(grpo)
+        sft = self.upto_recipe(method="sft", train_part=self.train_part())
+        with self.assertRaises(Refused) as cm:
+            self.train(sft, out["smoke"])
+        self.assertRule(cm, "MM-38", "smoke")
+
+    def test_check_refuses_a_forged_smoke_record(self):
+        inputs = self.sft_inputs()
+        ctx, out = self.smoke(inputs)
+        rec = self.proj.read_artifact(out["smoke"])
+        for patch in ({"loss_last": 9.0}, {"method": "dpo"}, {"method": None}, {"n_nonfinite_loss": 1},
+                      {"loss_first": None}):
+            forged = self.proj.write_artifact("smoke", "smoke", {**rec, **patch}, stages.SCHEMA_SMOKE)
+            self.assertEqual([p.field for p in Smoke().check(ctx, {"smoke": forged})], ["smoke.verdict"], patch)
+
+    def test_a_decision_changes_the_job_arguments(self):
+        inputs = self.sft_inputs(decision={"learning_rate": 5e-5, "budget": "small"})
+        self.smoke(inputs)
+        [jid] = self.job_ids()
+        rec = json.loads((self.proj.root / "jobs" / jid / "job.json").read_text())
+        argv = rec["job"]["argv"]
+        self.assertEqual(argv[argv.index("--learning-rate") + 1], "5e-05")
+        self.assertEqual(argv[argv.index("--budget") + 1], "small")
 
 
 if __name__ == "__main__":

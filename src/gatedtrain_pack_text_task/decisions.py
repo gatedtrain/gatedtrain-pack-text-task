@@ -154,10 +154,11 @@ def _base(raw: Any) -> Base:
                 dict(files), raw["added_by"], raw["added_on"], raw["provenance"])
 
 
-def load_bases(path: Path = LOCK_FILE) -> dict[str, Base]:
-    """The bases of the lock by id; a malformed lock is refused (TASK-2)."""
+def load_bases(path: Path | None = None) -> dict[str, Base]:
+    """The bases of the lock by id (the pack's `LOCK_FILE` unless `path` is given); a malformed lock is refused
+    (TASK-2)."""
     try:
-        doc = json.loads(Path(path).read_bytes().decode("utf-8"))
+        doc = json.loads(Path(path or LOCK_FILE).read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         raise _bad("the lock is not readable JSON") from None
     if not isinstance(doc, dict) or doc.get("schema_version") != LOCK_SCHEMA_VERSION \

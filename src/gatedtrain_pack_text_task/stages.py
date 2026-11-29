@@ -98,6 +98,9 @@ def _percentile(sorted_vals: list[int], pct: int) -> int:
 def base_schema() -> dict[str, Field]:
     """The base choice: one of the bases the owner enabled in the lock; the only one is the default."""
     ids = decisions.enabled_base_ids()
+    if not ids:
+        raise _refuse("TASK-2", "bases.lock.json", "the lock enables no base", "ask the owner to enable a base in the "
+                      "pack's bases.lock.json")
     return {"base": Field(ids, ids[0] if len(ids) == 1 else REQUIRED)}
 
 
@@ -117,6 +120,8 @@ def recipe_schema() -> dict[str, Any]:
 def recipe_decision(decision: Any) -> dict:
     """The recipe decision validated in two steps (the method first, then that method's settings): `{method,
     learning_rate, budget}` with defaults filled. TASK-3 for anything else."""
+    if decision is None:
+        decision = {}
     if not isinstance(decision, Mapping):
         return decisions.validate(decision, {})
     method = decisions.validate({k: v for k, v in decision.items() if k == "method"},
@@ -550,7 +555,7 @@ class WriteRecipe:
                           "rerun preregister")
         try:
             entry = ctx.trust.registration(digest)["evaluators"][0]
-        except (KeyError, IndexError, TypeError, ValueError, OSError):
+        except (Refused, KeyError, IndexError, TypeError, ValueError, OSError):
             raise _refuse("TASK-5", "inputs.registration", "the signed registration cannot be read", "rerun preregister") \
                 from None
         spec = library_scorers.library().get(name)
