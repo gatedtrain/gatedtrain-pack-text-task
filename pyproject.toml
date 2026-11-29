@@ -30,3 +30,4 @@ gatedtrain_pack_text_task = [
 
 [project.scripts]
 gatedtrain-pack-text-task-gen = "gatedtrain_pack_text_task.datagen:main"
+gatedtrain-pack-text-task-check = "gatedtrain_pack_text_task.data:main"
