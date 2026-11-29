@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gatedtrain-pack-text-task"
+version = "0.1.0.dev0"
+description = "Generic text-task scenario pack for the gatedtrain post-training framework"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+dependencies = ["gatedtrain>=0.8.0,<0.9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gatedtrain_pack_text_task = [
+    "generate_vllm.py",
+    "pipeline.yaml",
+    "train_grpo.py",
+    "train_sft.py",
+    "prompt.txt",
+    "bases.lock.json",
+    "eval-requirements.txt",
+    "runtime/*",
+    "eval/*",
+]
