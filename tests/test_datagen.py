@@ -26,6 +26,7 @@ class GenerateTest(unittest.TestCase):
             self.assertTrue(answer.label_ok("normalised_match", r["label"]))
             self.assertTrue(answer.label_ok("exact_match", r["label"]))
             self.assertLess(len(r["input"]), 600)
+            self.assertTrue(r["input"].startswith(datagen.INSTRUCTION))       # the task travels in the input
             self.assertNotIn(answer.ANSWER_OPEN, r["input"])
 
     def test_labels_are_balanced(self) -> None:

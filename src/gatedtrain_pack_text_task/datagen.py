@@ -42,6 +42,9 @@ _WORDS = {"billing": "the invoice", "network": "the wifi", "login": "the passwor
           "shipping": "the parcel", "other": "the newsletter"}
 _TONES = ("Hello,", "Hi team,", "Good morning,", "Dear support,", "Hey there,", "To whom it may concern,",
           "Greetings,", "Hi again,", "Quick note:", "Urgent:")
+# The pack's prompt only adds the answer protocol, so the task itself is part of every `input`.
+INSTRUCTION = ("Which area should this support ticket be routed to? Options: " + ", ".join(AREAS) +
+               ". Answer with the area name only.\n\nTicket: ")
 _DISTRACTORS = ("By the way, {w} is fine.", "Unrelated: {w} was never the problem.", "I already checked {w}.")
 BLOCKS = 4
 IDS_PER_BLOCK = 2_500                            # ticket numbers 00000-09999, one range of this size per block
@@ -63,7 +66,7 @@ def _ticket(area: str, cue: int, tone: int, distractor: int, number: int) -> str
     subjects, problems = _CUES[area]
     other = AREAS[(AREAS.index(area) + 1 + distractor // len(_DISTRACTORS)) % len(AREAS)]
     note = _DISTRACTORS[distractor % len(_DISTRACTORS)].format(w=_WORDS[other])
-    return f"{_TONES[tone]} {subjects[cue // 3]} {problems[cue % 3]} {note} Ticket #{number:05d}."
+    return f"{INSTRUCTION}{_TONES[tone]} {subjects[cue // 3]} {problems[cue % 3]} {note} Ticket #{number:05d}."
 
 
 def generate(n: int, *, seed: int, offset: int = 0) -> list[dict]:
