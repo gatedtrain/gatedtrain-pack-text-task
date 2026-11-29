@@ -1,5 +1,5 @@
 """The keeper's eval requirements (`eval-requirements.txt`, the input of `gatedtrain setup host --eval-requirements`),
-the lock it was exported from, and the README that names the pack's entry points and params."""
+and the lock it was exported from (README checks: tests/test_readme.py)."""
 
 import re
 import tomllib
@@ -123,80 +123,12 @@ class EvalRequirementsTest(unittest.TestCase):
 
     def test_pack_dependencies_unchanged(self):
         self.assertEqual(tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["dependencies"],
-                         ["gatedtrain>=0.7.2,<0.8"])
+                         ["gatedtrain>=0.8.0,<0.9"])
 
     def test_pack_version_is_one_value(self):
         """`__version__` and the project version are the same release (the README and the tag name it)."""
         import gatedtrain_pack_text_task as pack
         self.assertEqual(pack.__version__, tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"])
-
-
-class ReadmeTest(unittest.TestCase):
-    def setUp(self):
-        self.text = (REPO / "README.md").read_text()
-
-    def test_readme_names_entry_points_and_params(self):
-        project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
-        names = [*project["scripts"], *project["entry-points"]["gatedtrain.stages"]]
-        names += [e for group in project["entry-points"].values() for e in group]
-        for name in dict.fromkeys(names):
-            self.assertIn(name, self.text)
-        pipeline = yaml.safe_load((PACKAGE / "pipeline.yaml").read_text())
-        for stage in pipeline["stages"]:
-            for param, value in (stage.get("params") or {}).items():
-                if value is None:
-                    self.assertIn(param, self.text)
-        for env in ("GATEDTRAIN_PACK_TEXT_TASK_RUNTIME", "GATEDTRAIN_PACK_TEXT_TASK_EVAL_PYTHON"):
-            self.assertIn(env, self.text)
-
-    def test_readme_states_the_gatedtrain_release_and_keeper_modes(self):
-        """The README names the gatedtrain release the pack needs and the two keeper modes, so a result is described
-        with the mode that produced it (engineering rule 7)."""
-        flat = " ".join(self.text.split())
-        self.assertIn("`gatedtrain>=0.7.2,<0.8`", flat)
-        for needle in ("Changes in 0.3.0", "same-user", "separate-user", "docs/sudo-free-quickstart.md"):
-            self.assertIn(needle, flat)
-
-    def test_readme_runtime_and_keeper_install(self):
-        """The host file's runtime_dir is required (and equals the pipeline's) for a runtime of the owner's; the keeper's own
-        environment needs the pack; the eval CPython is installed by root under /opt/gatedtrain-keeper/python."""
-        flat = " ".join(self.text.split())
-        for needle in ("[packs.text-task] runtime_dir = \"/srv/gatedtrain/runtime-gsm8k\"",
-                       "must equal the pipeline params `smoke.runtime_dir` and `train.runtime_dir`",
-                       "the keeper's own environment", "the same version as the owner's",
-                       "env UV_PYTHON_INSTALL_DIR=/opt/gatedtrain-keeper/python uv python install 3.12",
-                       "openai/gsm8k"):
-            self.assertIn(needle, flat)
-        self.assertNotIn("(or set GATEDTRAIN_PACK_TEXT_TASK_RUNTIME)", flat)
-
-    def test_readme_eval_tree_has_a_same_user_path_without_sudo(self):
-        """0.3.2: a same-user keeper builds the eval tree with `gatedtrain setup eval-tree` (no sudo); the root script of
-        `setup host` stays for a separate-user keeper, and the README says which mode each is for."""
-        flat = " ".join(self.text.split())
-        for needle in ("gatedtrain setup eval-tree", "--requirements", "--python-version 3.12",
-                       "Same-user keeper (the default, no sudo)", "Separate-user keeper (one sudo)",
-                       "A separate-user keeper refuses a tree you own", "restart the keeper after any change",
-                       "gatedtrain>=0.7.2,<0.8"):
-            self.assertIn(needle, flat)
-        self.assertNotIn("Root, once, to build the keeper's eval tree", flat)       # the 0.3.1 sentence
-        same_user = flat.index("Same-user keeper (the default, no sudo)")
-        separate = flat.index("Separate-user keeper (one sudo)")
-        self.assertLess(same_user, separate)
-        self.assertNotIn("sudo", flat[same_user:separate].replace("no sudo", "").replace("without sudo", ""))
-
-    def test_readme_names_the_host_file_key_not_the_function_as_a_key(self):
-        """`owner_gpu_mem_limit_gb` is a function of gatedtrain; the host file's key is `gpu_mem_limit_gb`."""
-        flat = " ".join(self.text.split())
-        self.assertIn("the function `launch.owner_gpu_mem_limit_gb` (it reads the host file's key `gpu_mem_limit_gb`)", flat)
-
-    def test_readme_host_commands(self):
-        for needle in ("--inference-image", "--eval-requirements", "--eval-python", "uv sync --frozen",
-                       "env -u UV_COMPILE_BYTECODE", "100,000", "cooperative"):
-            self.assertIn(needle, self.text)
-        syncs = [line for line in self.text.splitlines() if "uv sync" in line]
-        self.assertTrue(syncs)
-        self.assertFalse([line for line in syncs if "--compile-bytecode" in line])
-        self.assertNotIn("/home/", self.text)
 
 
 if __name__ == "__main__":

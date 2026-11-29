@@ -1,8 +1,6 @@
 """The pack's scenario (`scenario.SCENARIO`), its pipeline file and its entry points, as gatedtrain loads them."""
 
 import hashlib
-import importlib
-import os
 import unittest
 from importlib import metadata
 from pathlib import Path
@@ -55,28 +53,25 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(dict(trust_stages.scenario_generators()), {})
         self.assertEqual(dict(trust_stages.scenario_batch_generators()), {"text_task_vllm": scenario.BATCH})
         self.assertEqual(trust_stages.scenario_pack_of("text_task_vllm"), "text-task")
-        spec = scorers.resolve("task_answer")
-        self.assertEqual((spec.name, spec.evaluator_id, spec.direction, spec.planning_sd, spec.score_range),
-                         ("task_answer", "task_answer@0.1", "higher_is_better", 0.5, (0.0, 1.0)))
-        self.assertLessEqual(spec.planning_sd, scorers.PLANNING_SD_BOUND)
-        self.assertIs(spec.fn, answer.score)
-        self.assertIs(spec.label_ok, answer.label_ok)
-        decl = scenario.SCENARIO.scorers["task_answer"]
-        self.assertEqual(decl["code_sha256"],
-                         "sha256:" + hashlib.sha256((PACKAGE / "answer.py").read_bytes()).hexdigest())
-        self.assertEqual((decl["what"], decl["unit"], list(decl["range"])),
-                         ("final numeric answer equals the label", "accuracy", [0, 1]))
-        self.assertEqual(adapter.EVALUATOR_ROWS[adapter.EVALUATOR_ID]["scorer"]["code_sha256"], decl["code_sha256"])
 
-    def test_changed_scorer_code_refused(self):
-        changed = scenario.Scenario(scenario.NAME, {}, scenario.SCENARIO.pipeline,
-                                    {"task_answer": {**scenario.SCORERS["task_answer"],
-                                                      "code_sha256": "sha256:" + "0" * 64}},
+    def test_the_pack_registers_no_scorer_of_its_own(self):
+        """The gate scores with a library scorer (AN-17): the pack adds none, so no pack code decides a PASS."""
+        self.assertEqual(dict(scenario.SCENARIO.scorers), {})
+        self.assertEqual(sorted(trust_stages.scenario_scorers()), [])
+        for name in answer.SCORERS:
+            self.assertEqual(scorers.resolve(name).source, scorers.LIBRARY_SOURCE)
+
+    def test_a_pack_scorer_named_like_a_library_scorer_would_be_refused(self):
+        """Why the pack cannot wrap a library scorer with the extraction: AN-17 refuses the name."""
+        decl = {"id": "x@0.1", "fn": answer.reward, "code_sha256": "sha256:" + hashlib.sha256(
+            (PACKAGE / "answer.py").read_bytes()).hexdigest(), "planning_sd": 0.5, "direction": "higher_is_better",
+                "range": [0, 1], "what": "w", "unit": "u"}
+        changed = scenario.Scenario(scenario.NAME, {}, scenario.SCENARIO.pipeline, {"exact_match": decl},
                                     {"text_task_vllm": scenario.BATCH})
         with mock.patch.object(trust_stages, "_scenario_entry_points", lambda: scenario_eps(changed)):
             trust_stages._reset_scenario_snapshot()
             with self.assertRaises(Refused) as cm:
-                scorers.resolve("task_answer")
+                scorers.resolve("exact_match")
         self.assertEqual({p.rule for p in cm.exception.problems}, {"AN-17"})
 
     def test_batch_generator(self):
@@ -86,30 +81,13 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(gen.script.is_file())
         self.assertEqual((gen.gpu, gen.time_limit_s, gen.eval_trees), (True, 1200, True))
 
-    def test_eval_python_default_and_override(self):
-        self.assertEqual(scenario.eval_python({}), "/opt/gatedtrain-keeper/eval-venv/bin/python")
-        self.assertEqual(scenario.eval_python({scenario.EVAL_PYTHON_ENV: ""}),
-                         "/opt/gatedtrain-keeper/eval-venv/bin/python")
-        self.assertEqual(scenario.eval_python({scenario.EVAL_PYTHON_ENV: "/srv/eval/venv/bin/python"}),
-                         "/srv/eval/venv/bin/python")
-        with self.assertRaises(ValueError):
-            scenario.eval_python({scenario.EVAL_PYTHON_ENV: "venv/bin/python"})
-
-    def test_eval_python_read_at_import(self):
-        env = {k: v for k, v in os.environ.items() if k != scenario.EVAL_PYTHON_ENV}
-
-        def reload(environ):
-            with mock.patch.dict(os.environ, environ, clear=True):
-                importlib.reload(scenario)
-        self.addCleanup(reload, dict(os.environ))
-        reload({**env, scenario.EVAL_PYTHON_ENV: "/srv/eval/venv/bin/python"})
-        self.assertEqual(scenario.BATCH.interpreter, "/srv/eval/venv/bin/python")
-        self.assertEqual(scenario.SCENARIO.batch_generators["text_task_vllm"].interpreter,
-                         "/srv/eval/venv/bin/python")
-        with self.assertRaises(ValueError):
-            reload({**env, scenario.EVAL_PYTHON_ENV: "relative/python"})
-        reload(env)
+    def test_no_environment_variable_names_the_eval_python(self):
+        """The GSM8K scenario's deprecated variable is not carried over: the keeper's `--eval-python` replaces the
+        interpreter (standards rule 4)."""
         self.assertEqual(scenario.BATCH.interpreter, "/opt/gatedtrain-keeper/eval-venv/bin/python")
+        self.assertFalse(hasattr(scenario, "EVAL_PYTHON_ENV"))
+        self.assertFalse(hasattr(scenario, "eval_python"))
+        self.assertNotIn("os.environ", (PACKAGE / "scenario.py").read_text())
 
     def test_pipeline(self):
         path = scenario.SCENARIO.pipeline
@@ -127,11 +105,13 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(refs[name].inputs["base"], "choose_task_and_base.base")
             self.assertEqual(refs[name].params, {"image": None, "runtime_dir": None, "python_dir": None})
         self.assertEqual(refs["train"].inputs["smoke"], "smoke.smoke")
-        self.assertEqual(refs["choose_task_and_base"].params, {"base_model_dir": None})
+        self.assertEqual(refs["choose_task_and_base"].params, {"base_model_dirs": None})
+        self.assertEqual(refs["write_recipe"].inputs, {"train_set": "build_train_set.train_set",
+                                                       "registration": "preregister.registration"})
         self.assertEqual(refs["evaluate_sealed"].inputs["baseline_model"], "choose_task_and_base.base")
         self.assertEqual(refs["evaluate_sealed"].inputs["candidate_model"], "train.model")
         text = path.read_text()
-        for key in ("image", "runtime_dir", "python_dir", "base_model_dir", "--pipeline"):
+        for key in ("image", "runtime_dir", "python_dir", "base_model_dirs", "--pipeline"):
             self.assertIn(key, text)
 
 
@@ -150,8 +130,8 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(st, {c.name: c for c in STAGE_CLASSES})
         self.assertEqual(set(st), set(STEPS.values()))
         ad = self.eps("gatedtrain.adapters")
-        self.assertEqual(set(ad), {"text-task-grpo"})
-        self.assertIs(ad["text-task-grpo"].load(), adapter.PLUGIN)
+        self.assertEqual(set(ad), {"text-task"})
+        self.assertIs(ad["text-task"].load(), adapter.PLUGIN)
 
 
 if __name__ == "__main__":
