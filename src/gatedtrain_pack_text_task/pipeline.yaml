@@ -1,0 +1,59 @@
+# The text-task pack's pipeline (scenario `text-task`): a keeper project only, since the models are evaluated by the
+# batch generator `text_task_vllm` in the keeper's inference container.
+#
+# Params with no usable default are null here; a stage refuses to run until they are set. `gatedtrain setup guide
+# --pack text-task` (when your gatedtrain has it) prints this file with the facts it can discover filled in; otherwise
+# copy this file, set them, and pass the copy to `gatedtrain project create --pipeline <copy> --keeper <socket>`:
+#
+#   choose_task_and_base.base_model_dirs   a map from a base id of the pack's `bases.lock.json` to the absolute path of
+#                                          that model's directory, downloaded on the host at the locked commit; every
+#                                          pinned file is checked against the lock (the only enabled base is
+#                                          qwen3-0.6b: `base_model_dirs: {qwen3-0.6b: /path/to/Qwen3-0.6B}`)
+#   smoke.image, train.image               the recipe's CUDA devel image pinned by digest, held by the owner's rootless
+#                                          Docker daemon (no job pulls an image)
+#   smoke.runtime_dir, train.runtime_dir   the runtime directory holding the owner-built `.venv` (from runtime/uv.lock,
+#                                          built without bytecode; job.py says how)
+#   smoke.python_dir, train.python_dir     the directory of uv-managed interpreters the venv was made from
+#
+# smoke and train take the same three values. Optional params: `cuda_arch` on both and `memory_limit_gb` on smoke only
+# (`params: {..., cuda_arch: "8.9"}`); left out, the job exports no TORCH_CUDA_ARCH_LIST (the toolchain reads the GPU):
+#
+#   smoke.cuda_arch, train.cuda_arch      the GPU's compute capability, such as 8.9 (`nvidia-smi --query-gpu=compute_cap`)
+#   smoke.memory_limit_gb                 a smoke bound LOWER than the owner's, in GB (10^9 bytes). The owner's bound is
+#                                         the host file's `gpu_mem_limit_gb` (default 22.5); a higher value is refused.
+#                                         Recorded in the smoke record
+#
+# What an agent may choose is not in this file: `task_choose_task_and_base` takes the decision `{"base": <id>}` and
+# `task_write_recipe` takes `{"method": "grpo"|"sft", "learning_rate": ..., "budget": "small"|"standard"}`; each stage's
+# `plan` lists the allowed values (enumerations only). The metric (scorer, parameters, margin) is chosen by the person
+# at `preregister`; the recipe stage reads it from the signed registration, so it follows `preregister`.
+name: text-task
+stages:
+  - {name: intake_seal, stage: intake_seal}
+  - {name: profile_data, stage: task_profile_data,
+     inputs: {train_part: intake_seal.train_part}}
+  - {name: choose_task_and_base, stage: task_choose_task_and_base,
+     params: {base_model_dirs: null},
+     inputs: {profile: profile_data.profile}}
+  - {name: preregister, stage: preregister,
+     inputs: {sealed_summary: intake_seal.sealed_summary, deployment: choose_task_and_base.deployment,
+              base_model: choose_task_and_base.base}}
+  - {name: build_train_set, stage: task_build_train_set,
+     inputs: {train_part: intake_seal.train_part}}
+  - {name: write_recipe, stage: task_write_recipe,
+     inputs: {train_set: build_train_set.train_set, registration: preregister.registration}}
+  - {name: smoke, stage: task_smoke,
+     params: {image: null, runtime_dir: null, python_dir: null},
+     inputs: {base: choose_task_and_base.base, train_set: build_train_set.train_set, recipe: write_recipe.recipe}}
+  - {name: train, stage: task_train,
+     params: {image: null, runtime_dir: null, python_dir: null},
+     inputs: {base: choose_task_and_base.base, train_set: build_train_set.train_set, recipe: write_recipe.recipe,
+              smoke: smoke.smoke}}
+  - {name: evaluate_sealed, stage: evaluate_sealed,
+     inputs: {registration: preregister.registration, baseline_model: choose_task_and_base.base,
+              candidate_model: train.model}}
+  - {name: gate, stage: gate,
+     inputs: {registration: preregister.registration, baseline_records: evaluate_sealed.baseline_records,
+              candidate_records: evaluate_sealed.candidate_records}}
+  - {name: report, stage: report,
+     inputs: {registration: preregister.registration, power: intake_seal.power, gate_result: gate.gate_result}}
