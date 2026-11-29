@@ -31,3 +31,17 @@ gatedtrain_pack_text_task = [
 [project.scripts]
 gatedtrain-pack-text-task-gen = "gatedtrain_pack_text_task.datagen:main"
 gatedtrain-pack-text-task-check = "gatedtrain_pack_text_task.data:main"
+
+[project.entry-points."gatedtrain.scenarios"]
+text-task = "gatedtrain_pack_text_task.scenario:SCENARIO"
+
+[project.entry-points."gatedtrain.stages"]
+task_profile_data = "gatedtrain_pack_text_task.stages:ProfileData"
+task_choose_task_and_base = "gatedtrain_pack_text_task.stages:ChooseTaskAndBase"
+task_build_train_set = "gatedtrain_pack_text_task.stages:BuildTrainSet"
+task_write_recipe = "gatedtrain_pack_text_task.stages:WriteRecipe"
+task_smoke = "gatedtrain_pack_text_task.stages:Smoke"
+task_train = "gatedtrain_pack_text_task.stages:Train"
+
+[project.entry-points."gatedtrain.adapters"]
+text-task = "gatedtrain_pack_text_task.adapter:PLUGIN"
