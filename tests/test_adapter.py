@@ -84,9 +84,9 @@ class AdapterRowTests(unittest.TestCase):
 
     def test_output_root_is_an_input_root(self):
         for name in adapter.NAMES.values():
-            cfg = launch.adapter_config(launch.HostConfig(host_work="/srv/gatedtrain/work",
-                                                          output_root="/srv/gatedtrain/out"), name)
-            self.assertIn("/srv/gatedtrain/out", cfg.input_roots)
+            cfg = launch.adapter_config(launch.HostConfig(host_work="/fake/work",
+                                                          output_root="/fake/out"), name)
+            self.assertIn("/fake/out", cfg.input_roots)
             self.assertNotIn("{output_root}", cfg.input_roots)
 
     def test_collect_interface_refuses(self):
