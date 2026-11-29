@@ -27,3 +27,6 @@ gatedtrain_pack_text_task = [
     "runtime/*",
     "eval/*",
 ]
+
+[project.scripts]
+gatedtrain-pack-text-task-gen = "gatedtrain_pack_text_task.datagen:main"
