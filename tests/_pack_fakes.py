@@ -7,7 +7,9 @@
   A model file holds `<profile> step <N> <name>`, so the full run's `model.safetensors` starts with `full step`.
 - `play_inference` plays `generate_vllm.py` in the keeper's inference container: one canonical prediction line per
   seed and item in `/out/predictions.jsonl`: the item's label text for a model whose `model.safetensors` starts with
-  `full step` (the candidate), and "wrong" for any other model (the base). That is what the real generator writes after
+  `full step` (the candidate), and "wrong" for any other model (the base) except on every tenth item (by a hash of its
+  input), which the base gets right: the paired differences then vary, since a zero-width interval is never PASS
+  (gatedtrain `gates`, design 05 section 3.6). That is what the real generator writes after
   its extraction. The labels come from an intake data file (`{"input", "label"}` lines) keyed by input, since the
   container's items carry inputs only.
 """
@@ -163,7 +165,8 @@ def play_inference(run_spec, host_path, labels: dict, sampler_log: Path | None =
     lines = []
     for seed in doc["seeds"]:
         for item in items:
-            text = answer.label_text(labels[item["input"]]) if candidate else "wrong"
+            right = candidate or hashlib.sha256(item["input"].encode()).digest()[0] % 10 == 0
+            text = answer.label_text(labels[item["input"]]) if right else "wrong"
             lines.append(json.dumps({"item_id": item["item_id"], "prediction": text, "seed": seed}, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                                     allow_nan=False))
     (arg("--out") / "predictions.jsonl").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
