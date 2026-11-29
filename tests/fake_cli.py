@@ -10,7 +10,7 @@ the `nvidia-smi` probe raise (`run_cli._forbid_real_tools`), so no code path can
 
 The fake runtimes run `gatedtrain.testing.fake_runtime.subprocess_handler` for every container, which would run the
 container's script on the host; here it is replaced, before the switches take it, by `handler`, which plays the
-script instead (`_pack_fakes`): the pack's training job (`/inputs/train_grpo.py`) or its batch generator
+script instead (`_pack_fakes`): the pack's training jobs (`/inputs/train_grpo.py`, `/inputs/train_sft.py`) or its batch generator
 (`/gen/generate_vllm.py`, answering with the labels of the intake data file named by `GATEDTRAIN_PACK_TEST_LABELS`
 and appending the sampler document it is given to `GATEDTRAIN_PACK_TEST_SAMPLER_LOG` when that is set).
 Any other container command fails the run.
@@ -28,6 +28,7 @@ from gatedtrain.testing import fake_runtime
 from _pack_fakes import labels_by_input, play_inference, play_training
 
 LABELS_ENV = "GATEDTRAIN_PACK_TEST_LABELS"
+LOCK_ENV = "GATEDTRAIN_PACK_TEST_LOCK"                  # test only: a base lock whose hashes are those of the fake hub
 SAMPLER_LOG_ENV = "GATEDTRAIN_PACK_TEST_SAMPLER_LOG"     # where the batch generator's play logs its sampler documents
 SWITCHES = (("GATEDTRAIN_TEST_BACKEND_RUNTIME", "_fake_backend_runtime"),
             ("GATEDTRAIN_TEST_HOST_VIEW", "_fake_host_view"),
@@ -44,7 +45,7 @@ def load_run_cli(src: str):
 
 def handler(run_spec, host_path) -> int:
     argv = list(run_spec.argv)
-    if "/inputs/train_grpo.py" in argv:
+    if "/inputs/train_grpo.py" in argv or "/inputs/train_sft.py" in argv:
         return play_training(run_spec, host_path)
     if "/gen/generate_vllm.py" in argv:
         log = os.environ.get(SAMPLER_LOG_ENV)
@@ -63,6 +64,10 @@ def main(argv: list[str]) -> int:
     for env, switch in SWITCHES:
         if os.environ.get(env):
             getattr(run_cli, switch)(os.environ[env])
+    if os.environ.get(LOCK_ENV):                        # the product has no such switch (standards rule 4)
+        from gatedtrain_pack_text_task import decisions
+
+        decisions.LOCK_FILE = Path(os.environ[LOCK_ENV])
     from gatedtrain import cli
 
     return cli.main(argv)

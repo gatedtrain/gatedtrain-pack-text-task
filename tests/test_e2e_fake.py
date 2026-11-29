@@ -12,8 +12,8 @@ Nothing touches Docker, a GPU or the host's Docker groups:
 - the keeper is a same-user subprocess (gatedtrain's `tests/_keeper.py`, started through `fake_cli.py`) whose
   inference containers run on its own `FakeRuntime` (`GATEDTRAIN_TEST_KEEPER_RUNTIME`) and are played by
   `_pack_fakes.play_inference`: the candidate answers every item right, the base answers 0;
-- the keeper's eval tree is a temporary directory holding a stand-in interpreter file, which the batch generator
-  names through `GATEDTRAIN_PACK_TEXT_TASK_EVAL_PYTHON`;
+- the keeper's eval tree is a temporary directory holding a stand-in interpreter file, which the keeper's own
+  `--eval-python` option names (the pack has no environment variable for it);
 - the switches make the Docker CLI runtime and the `nvidia-smi` probe raise, and every subprocess finds a `docker`
   and an `nvidia-smi` on its `PATH` that only leave a mark: the test fails when a mark exists.
 
@@ -40,8 +40,8 @@ import yaml
 from gatedtrain.ext import launch
 from gatedtrain.testing.fake_runtime import FakeRuntime
 
-from gatedtrain_pack_text_task import job, scenario
-from _pack_fakes import HF_TEMPLATE, SIX, write_hf_hub
+from gatedtrain_pack_text_task import answer, datagen, job, scenario
+from _pack_fakes import HF_TEMPLATE, SIX, write_hf_hub, write_lock
 
 TESTS = Path(__file__).resolve().parent
 WRAPPER = TESTS / "fake_cli.py"
@@ -59,8 +59,7 @@ TRIPWIRE = "#!/bin/sh\necho \"$0 $*\" >> '{mark}'\nexit 1\n"
 # Variables of the outer environment that would change what the subprocesses run: gatedtrain's ext host overrides and
 # the switches and pack variables this test sets itself where it means to.
 _OWN_ENV = ("GATEDTRAIN_TEST_BACKEND_RUNTIME", "GATEDTRAIN_TEST_KEEPER_RUNTIME", "GATEDTRAIN_TEST_HOST_VIEW",
-            "GATEDTRAIN_PACK_TEXT_TASK_RUNTIME", scenario.EVAL_PYTHON_ENV, "GATEDTRAIN_PACK_TEST_LABELS",
-            "GATEDTRAIN_PACK_TEST_SAMPLER_LOG")
+            "GATEDTRAIN_PACK_TEST_LABELS", "GATEDTRAIN_PACK_TEST_SAMPLER_LOG", "GATEDTRAIN_PACK_TEST_LOCK")
 
 
 def base_env() -> dict[str, str]:
@@ -97,18 +96,11 @@ def load_keeper_harness(src: Path) -> types.ModuleType:
 
 
 def write_data(path: Path) -> None:
-    """GSM8K-like intake rows, each input distinct and recognisable (the sealed-input scan looks for every one).
-    Every tenth label is 0, which the base's fake answer ("The answer is 0") gets right: the paired differences then
-    vary, since a zero-width interval is never PASS (gatedtrain `gates`, design 05 section 3.6)."""
-    lines = []
-    for i in range(N_ROWS):
-        a, b = 3 + i % 17, 5 + i // 17
-        if i % 10 == 0:
-            text, label = f"Sam has {a} marbles and loses {a}. How many now?", 0
-        else:
-            text, label = f"Sam has {a} marbles and finds {b} more. How many now?", a + b
-        lines.append(json.dumps({"input": f"Q{i:04d}-e2e: {text}", "label": str(label)}))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    """Ticket-routing rows of the pack's own generator, each input distinct and recognisable (the sealed-input scan
+    looks for every one): the generated ticket number plus an `-e2e` marker."""
+    rows = datagen.generate(N_ROWS, seed=5, offset=datagen.GRPO_BLOCK)
+    path.write_text("".join(json.dumps({"input": f"Q{i:04d}-e2e: {r['input']}", "label": r["label"]}) + "\n"
+                            for i, r in enumerate(rows)), encoding="utf-8")
 
 
 @unittest.skipUnless(sys.platform == "linux", "the keeper is Linux only (Unix socket, SO_PEERCRED)")
@@ -145,6 +137,8 @@ class PackEndToEndTest(unittest.TestCase):
         (self.runtime / ".venv" / "pyvenv.cfg").write_text(f"home = {self.python / TREE / 'bin'}\n")
         shutil.copyfile(job.LOCK_FILE, self.runtime / "uv.lock")
         write_hf_hub(self.hub)                  # the hub's layout: the chat template inside tokenizer_config.json
+        self.lock = self.tmp / "bases.lock.json"
+        write_lock(self.lock, self.hub)
         self.eval_python = self.eval_tree / "venv" / "bin" / "python"
         self.eval_python.write_text("fake eval interpreter")
         self.host_file = self.tmp / "host.toml"
@@ -169,14 +163,15 @@ class PackEndToEndTest(unittest.TestCase):
         env.update(common)
         env.update({launch.ENV_HOST_WORK: str(self.work), launch.ENV_OUTPUT_ROOT: str(self.out_root),
                     launch.ENV_HOST_CONFIG: str(self.host_file),
-                    "GATEDTRAIN_TEST_BACKEND_RUNTIME": f"fake:{self.fake}"})
+                    "GATEDTRAIN_TEST_BACKEND_RUNTIME": f"fake:{self.fake}",
+                    "GATEDTRAIN_PACK_TEST_LOCK": str(self.lock)})
         self.env = env
         self.outputs: list[str] = []
         self._n = 0
 
         raw = yaml.safe_load(scenario.SCENARIO.pipeline.read_text())
         refs = {s["name"]: s for s in raw["stages"]}
-        refs["choose_task_and_base"]["params"]["base_model_dir"] = str(self.hub)
+        refs["choose_task_and_base"]["params"]["base_model_dirs"] = {"qwen3-0.6b": str(self.hub)}
         for name in ("smoke", "train"):
             refs[name]["params"].update(image=job.IMAGE, runtime_dir=str(self.runtime), python_dir=str(self.python))
         self.pipeline = self.tmp / "pipeline.yaml"
@@ -247,16 +242,22 @@ class PackEndToEndTest(unittest.TestCase):
             self.assertIsNone(hit, f"{where} holds the sealed input {hit and hit.group(0)!r}")
 
     # the end to end -----------------------------------------------------------------------------------------------
-    def test_e2e_fake(self) -> None:
+    def test_e2e_fake_grpo(self) -> None:
+        self.e2e("grpo", {"method": "grpo", "learning_rate": 1e-5, "budget": "standard"}, 100)
+
+    def test_e2e_fake_sft(self) -> None:
+        self.e2e("sft", {"method": "sft", "budget": "small"}, 4)
+
+    def e2e(self, method: str, recipe: dict, checkpoint: int) -> None:
         root = self.tmp / "proj"
-        self.cli("project", "create", str(root), "--goal", "gsm8k final answers", "--data", str(self.data),
+        self.cli("project", "create", str(root), "--goal", "route support tickets", "--data", str(self.data),
                  "--pipeline", str(self.pipeline), "--gpu-hours", "4", "--keeper", str(self.kp.socket))
         for ref in BEFORE_CONFIRM:
             self.stage(root, ref, {"accept_inconclusive": True} if ref == "intake_seal" else None)
-        metric = {"metric_confirmed": True, "scorer": "task_answer", "margin": MARGIN}
+        metric = {"metric_confirmed": True, "scorer": "normalised_match", "margin": MARGIN}
         self.cli("keeper", "confirm", str(root), "--decision", self.decision(metric), "--yes")
         for ref in TO_TRAIN:
-            self.stage(root, ref, metric if ref == "preregister" else None)
+            self.stage(root, ref, {"preregister": metric, "write_recipe": recipe}.get(ref))
         for ref in ("train", "evaluate_sealed", "gate", "report"):
             self.stage(root, ref)
 
@@ -268,14 +269,19 @@ class PackEndToEndTest(unittest.TestCase):
         self.assertEqual(self.read(root, "stages/gate/gate_result.json")["status"], "PASS")
 
         reg = self.read(root, "stages/preregister/registration.json")
-        self.assertEqual((reg["scorer"], reg["direction"], reg["margin"]), ("task_answer", "higher_is_better", MARGIN))
+        self.assertEqual((reg["scorer"], reg["direction"], reg["margin"]), ("normalised_match", "higher_is_better", MARGIN))
         base = self.read(root, "stages/choose_task_and_base/base.json")
         model = self.read(root, "stages/train/model.json")
-        self.assertEqual((base["generator"], base["label"]), ("text_task_vllm", "base"))
+        self.assertEqual((base["generator"], base["label"], base["base_id"]), ("text_task_vllm", "base", "qwen3-0.6b"))
         self.assertEqual([Path(f["path"]).name for f in base["files"]], list(SIX))
         self.assertEqual(Path(base["files"][5]["path"]).read_bytes(), HF_TEMPLATE.encode("utf-8"))
         self.assertEqual((model["generator"], model["label"], model["checkpoint"]),
-                         ("text_task_vllm", "candidate", 100))
+                         ("text_task_vllm", "candidate", checkpoint))
+        rec = self.read(root, "stages/write_recipe/recipe.json")
+        self.assertEqual((rec["method"], rec["scorer"], rec["scorer_params"]), (method, "normalised_match", {}))
+        self.assertEqual(rec["decision"]["method"], method)
+        self.assertEqual((rec["learning_rate"], rec["budget"]), (recipe.get("learning_rate", rec["learning_rate"]),
+                                                                  recipe.get("budget", "standard")))
         self.assertEqual([Path(f["path"]).name for f in model["files"]], list(SIX))
 
         report = self.read(root, "stages/report/report.json")
@@ -322,7 +328,7 @@ class KeeperEnvTest(unittest.TestCase):
         if src is None:
             self.skipTest(f"{SRC_ENV} is unset")
         mod = load_keeper_harness(src)
-        outer = {launch.ENV_PREFIX + "OUTPUT_ROOT": "/elsewhere", "GATEDTRAIN_PACK_TEXT_TASK_RUNTIME": "/elsewhere",
+        outer = {launch.ENV_PREFIX + "OUTPUT_ROOT": "/elsewhere", "GATEDTRAIN_PACK_TEST_LOCK": "/elsewhere",
                  "GATEDTRAIN_TEST_KEEPER_RUNTIME": "fake:x:y", "PACK_TEST_KEEP": "1"}
         with mock.patch.dict(os.environ, outer):
             got = mod.cli_env()
