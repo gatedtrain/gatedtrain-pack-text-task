@@ -40,7 +40,7 @@ COMMON = {
     "learning_rate": 2.0e-5,
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
-    "warmup_ratio": 0.05,
+    "warmup_steps": 0.05,                 # transformers 5: a value below 1 is a ratio of the total steps
     "max_length": 512,
     "seed": 42,
 }
@@ -126,7 +126,7 @@ def build_config(s: dict, out: Path, dry_run: bool = False):
         learning_rate=s["learning_rate"],
         weight_decay=s["weight_decay"],
         max_grad_norm=s["max_grad_norm"],
-        warmup_ratio=s["warmup_ratio"],
+        warmup_steps=s["warmup_steps"],
         lr_scheduler_type="linear",
         max_length=s["max_length"],
         completion_only_loss=True,
