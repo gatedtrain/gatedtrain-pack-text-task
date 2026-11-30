@@ -61,6 +61,7 @@ SAMPLED_SAMPLER = {"name": "vllm", "temperature": 0.7, "top_p": 1.0, "max_new_to
 SAMPLED_SEEDS = [11, 12, 13, 14]
 DECODINGS = {"greedy": (GREEDY_SAMPLER, GREEDY_SEEDS), "sampled": (SAMPLED_SAMPLER, SAMPLED_SEEDS)}
 TRAINING_SEED = 42                      # the scripts' COMMON["seed"]
+GRPO_MIN_ROWS = 32                      # train_grpo.py COMMON["prompts_per_step"]: a step needs that many prompts
 JOB_POLL_S = 30.0
 # Owner decision Q-M1-2 (2026-11-29): no default method in development; the released pack defaults to SFT only after
 # both end-to-end runs (GRPO and SFT) have passed. REQUIRED makes a missing `method` a refusal.
@@ -244,9 +245,15 @@ def _same(path: Path, sha256: str) -> bool:
         return False
 
 
-def _replace(dst: Path, write) -> str:
+class _ChangedDuringCopy(Exception):
+    pass
+
+
+def _replace(dst: Path, write, expect: str | None = None) -> str:
     """`dst` replaced (never through a link) by a mode 0644 file that `write(f, h)` fills while updating the hash
-    `h`: a temporary file in the same directory, synced and renamed. The new content's `sha256:`."""
+    `h`: a temporary file in the same directory, synced and renamed. The new content's `sha256:`. With `expect`, the
+    temporary file is renamed only when its hash is `expect`; otherwise it is removed and `_ChangedDuringCopy` is
+    raised, so a destination never holds bytes the caller did not pin."""
     tmp = dst.with_name(f".{dst.name}.tmp")
     try:
         tmp.unlink()
@@ -258,9 +265,13 @@ def _replace(dst: Path, write) -> str:
         write(f, h)
         f.flush()
         os.fsync(f.fileno())
+    got = "sha256:" + h.hexdigest()
+    if expect is not None and got != expect:
+        os.unlink(tmp)
+        raise _ChangedDuringCopy(got)
     os.chmod(tmp, 0o644)
     os.replace(tmp, dst)
-    return "sha256:" + h.hexdigest()
+    return got
 
 
 def _write_bytes(dst: Path, data: bytes) -> None:
@@ -294,11 +305,11 @@ def _copy(src: Path, dst: Path, expect: str | None = None) -> str:
             for chunk in iter(lambda: fi.read(_CHUNK), b""):
                 f.write(chunk)
                 h.update(chunk)
-    got = _replace(dst, write)
-    if got != want:
+    try:
+        return _replace(dst, write, want)
+    except _ChangedDuringCopy:
         raise _refuse("TASK-2", "params.base_model_dirs", f"{src.name} changed while it was copied",
-                      "leave the base model directory unchanged and run the stage again")
-    return got
+                      "leave the base model directory unchanged and run the stage again") from None
 
 
 def _backend(ctx: StageContext, stage: str) -> Any:
@@ -318,9 +329,10 @@ def train_jsonl(rows: list[dict]) -> bytes:
 def _package_hashes(method: str) -> dict[str, str]:
     """The hashes of the pack files a job of `method` mounts and runs (job.train_job): its script, the GRPO script
     SFT imports, the prompt file and the answer protocol file."""
-    out = {"script_sha256": _sha256_path(job_mod.SCRIPTS[method]), "prompt_sha256": _sha256_path(job_mod.PROMPT_FILE),
-           "answer_sha256": _sha256_path(job_mod.ANSWER_FILE)}
-    if method == "sft":
+    out = {"script_sha256": _sha256_path(job_mod.SCRIPTS[method]), "prompt_sha256": _sha256_path(job_mod.PROMPT_FILE)}
+    if method == "grpo":
+        out["answer_sha256"] = _sha256_path(job_mod.ANSWER_FILE)          # the reward; SFT mounts no answer.py
+    else:
         out["common_script_sha256"] = _sha256_path(job_mod.SCRIPTS["grpo"])
     return out
 
@@ -405,13 +417,23 @@ class ChooseTaskAndBase:
 
     @staticmethod
     def _template(src: Path) -> bytes:
-        """The UTF-8 bytes of the string `chat_template` of `src/tokenizer_config.json`, for a base whose lock lists
-        no chat_template.jinja. TASK-2 when the file is unreadable or the field is not a non-empty string."""
+        """`_template_from` the bytes of `src/tokenizer_config.json` (plan and source checks only: the run derives
+        the template from the bytes it verified and copied)."""
+        try:
+            data = (src / "tokenizer_config.json").read_bytes()
+        except OSError:
+            data = b""
+        return ChooseTaskAndBase._template_from(data)
+
+    @staticmethod
+    def _template_from(data: bytes) -> bytes:
+        """The UTF-8 bytes of the string `chat_template` of a tokenizer_config.json given as bytes, for a base whose
+        lock lists no chat_template.jinja. TASK-2 when it is not readable JSON or the field is not a non-empty string."""
         fix = ("download the complete model at the locked commit: its tokenizer_config.json holds the chat template "
                "as the string `chat_template`")
         try:
-            tok = json.loads((src / "tokenizer_config.json").read_bytes().decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+            tok = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             raise _refuse("TASK-2", "params.base_model_dirs", "tokenizer_config.json is not readable JSON", fix) from None
         template = tok.get("chat_template") if isinstance(tok, dict) else None
         if not (isinstance(template, str) and template):
@@ -448,11 +470,22 @@ class ChooseTaskAndBase:
         sampler, seeds = self._decoding(ctx)
         out = _backend(ctx, self.name).new_output_dir(BASE_DIR)
         files = []
+        template = None
         for n in DEPLOYABLE:
             if n == TEMPLATE and TEMPLATE not in base.files:
-                data = self._template(src)
+                data = template            # derived from the tokenizer_config bytes verified below, never re-read
                 _write_bytes(out / n, data)
                 sha = _sha256_bytes(data)
+            elif n == "tokenizer_config.json" and TEMPLATE not in base.files:
+                # Read once: the bytes are hashed against the lock, written, and the template comes from them.
+                raw = (src / n).read_bytes()
+                sha = _sha256_bytes(raw)
+                if sha != "sha256:" + base.files[n]:
+                    raise _refuse("TASK-2", "params.base_model_dirs", f"{n} is not the file the base lock pins (its "
+                                  "sha256 differs)", "download the model again at the locked commit, or ask the owner "
+                                  "to update the lock")
+                template = self._template_from(raw)
+                _write_bytes(out / n, raw)
             else:
                 sha = _copy(src / n, out / n, "sha256:" + base.files[n])
             files.append({"path": str(out / n), "sha256": sha})
@@ -483,6 +516,16 @@ class ChooseTaskAndBase:
         wrong = [n for n, h in locked.files.items() if n in pinned and pinned[n] != "sha256:" + h]
         if wrong:
             return [Problem("TASK-2", "base.files", f"{', '.join(sorted(wrong))}: not the file the lock pins", fix)]
+        if TEMPLATE not in locked.files:                 # the template must be the one in the verified tokenizer config
+            try:
+                d = _model_files(base, "base", "TASK-2", fix)
+                want = self._template_from((d / "tokenizer_config.json").read_bytes())
+                ok = (d / TEMPLATE).read_bytes() == want
+            except (Refused, OSError):
+                ok = False
+            if not ok:
+                return [Problem("TASK-2", "base.files", f"{TEMPLATE}: not the chat template of the verified "
+                                "tokenizer_config.json", fix)]
         bad = _changed_files(base) + [Path(f["path"]).name for f in base["files"] if os.path.exists(f["path"])
                                       and stat.S_IMODE(os.lstat(f["path"]).st_mode) != 0o644]
         if bad:
@@ -581,6 +624,9 @@ class WriteRecipe:
                           f"labels fit {', '.join(ts.get('fits', [])) or 'none of the scorers'}",
                           "preregister with a scorer the labels fit, or fix the labels")
         method = chosen["method"]
+        if method == "grpo" and ts.get("n", 0) < GRPO_MIN_ROWS:
+            raise _refuse("TASK-5", "inputs.train_set", f"GRPO needs at least {GRPO_MIN_ROWS} training rows for one "
+                          f"step and there are {ts.get('n')}", "choose SFT, or add data")
         steps = job_mod.BUDGETS[method][chosen["budget"]]
         return {**_meta(SCHEMA_RECIPE), "decision": chosen, "method": method, "scorer": scorer,
                 "scorer_params": params, "learning_rate": chosen["learning_rate"], "budget": chosen["budget"],
@@ -602,22 +648,17 @@ class WriteRecipe:
                                                      SCHEMA_RECIPE)}
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        """The recipe must be exactly what its own decision, the signed registration, the training set and this pack's
+        files give: every field is re-derived, none is trusted."""
         r = ctx.project.read_artifact(outputs["recipe"])
         fix = "rerun task_write_recipe"
-        method = r.get("method")
-        if method not in job_mod.METHODS:
-            return [Problem("TASK-5", "recipe.method", "the recipe names no method of this pack", fix)]
-        if r.get("train_set_sha256") != ctx.inputs["train_set"].sha256 or \
-                r.get("registration_sha256") != ctx.inputs["registration"].sha256 or \
-                any(r.get(k) != v for k, v in _package_hashes(method).items()):
-            return [Problem("TASK-5", "recipe", "the recipe is not for this training set, this registration and this "
-                            "pack's files", fix)]
         try:
-            again = recipe_decision(r.get("decision"))
+            again = self._recipe(ctx, r.get("decision"))
         except Refused as exc:
             return list(exc.problems)
-        if again != r.get("decision") or r.get("learning_rate") != again["learning_rate"] or r.get("budget") != again["budget"]:
-            return [Problem("TASK-3", "recipe.decision", "the recipe's choices are not a point of the pack's grid", fix)]
+        if again != r:
+            return [Problem("TASK-5", "recipe", "the recipe is not what its decision, the registration, the training "
+                            "set and this pack's files give", fix)]
         return []
 
 
@@ -723,7 +764,8 @@ class _JobStage:
         method = recipe["method"]
         backend = _backend(ctx, self.name)
         digest = ctx.inputs["train_set"].sha256.removeprefix("sha256:")[:12]
-        inputs = backend.new_output_dir(f"{INPUTS_DIR}-{digest}")
+        recipe_digest = ctx.inputs["recipe"].sha256.removeprefix("sha256:")[:12]
+        inputs = backend.new_output_dir(f"{INPUTS_DIR}-{digest}-{recipe_digest}")
         _write_bytes(inputs / "train.jsonl", train_jsonl(ts["rows"]))
         _write_bytes(inputs / "prompt.txt", job_mod.PROMPT_FILE.read_bytes())
         _write_bytes(inputs / "answer.py", job_mod.ANSWER_FILE.read_bytes())
@@ -828,7 +870,7 @@ def sft_reasons(m: dict, memory_limit_gb: float = MEMORY_LIMIT_GB) -> list[str]:
         out.append(f"only {m['n_loss_points']} loss points (at least {MIN_LOSS_POINTS} are needed to judge)")
     elif not m["loss_last"] < m["loss_first"]:
         out.append(f"the loss did not go down ({m['loss_first']:g} to {m['loss_last']:g})")
-    if m["peak_gpu_mem_gb"] > memory_limit_gb:
+    if not m["peak_gpu_mem_gb"] <= memory_limit_gb:                 # also true for NaN
         out.append(f"peak GPU memory {m['peak_gpu_mem_gb']:g} GB is over the bound of {memory_limit_gb:g} GB")
     return out
 
@@ -846,7 +888,7 @@ def smoke_reasons(m: dict, memory_limit_gb: float = MEMORY_LIMIT_GB) -> list[str
         d = m["n_distinct_completions"]
         if d < 2:
             out.append(f"{d} distinct completion{'' if d == 1 else 's'} across {m['n_samples']} samples")
-    if m["peak_gpu_mem_gb"] > memory_limit_gb:
+    if not m["peak_gpu_mem_gb"] <= memory_limit_gb:                 # also true for NaN
         out.append(f"peak GPU memory {m['peak_gpu_mem_gb']:g} GB is over the bound of {memory_limit_gb:g} GB")
     return out
 
@@ -917,6 +959,12 @@ class Smoke(_JobStage):
                 again = sft_reasons(s, bound)
             else:
                 again = ["the smoke record names no method"]
+            recipe = ctx.project.read_artifact(ctx.inputs["recipe"])
+            if s.get("method") != recipe.get("method") or s.get("steps") != recipe.get("smoke_steps"):
+                again = again + ["the record's method or step count is not the recipe's"]
+            for key in ("base", "train_set", "recipe"):
+                if s.get(f"{key}_sha256") != ctx.inputs[key].sha256:
+                    again = again + [f"the record was made for another {key}"]
         except (KeyError, TypeError, ValueError):
             again = ["incomplete record"]
         if s.get("verdict") != "PASS" or s.get("reasons") != [] or again:
@@ -978,7 +1026,8 @@ class Train(_JobStage):
                           f"lacks {', '.join(missing)}", "fix the training script's save and run the stage again")
         files = backend.hand_off(job_id, [f"checkpoint-{last}/{n}" for n in DEPLOYABLE])
         model = {**_meta(SCHEMA_MODEL_REF), "generator": GENERATOR, "label": "candidate", "job_id": job_id,
-                 "checkpoint": last, "files": files}
+                 "checkpoint": last, "files": files, "base_sha256": ctx.inputs["base"].sha256,
+                 "recipe_sha256": ctx.inputs["recipe"].sha256, "smoke_sha256": ctx.inputs["smoke"].sha256}
         return {"model": ctx.project.write_artifact(ctx.stage or self.name, "model", model, SCHEMA_MODEL_REF)}
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
@@ -986,6 +1035,13 @@ class Train(_JobStage):
         m = ctx.project.read_artifact(outputs["model"])
         if m.get("generator") != GENERATOR or m.get("label") != "candidate":
             return [Problem("TASK-6", "model", f"the model is not a {GENERATOR} candidate", fix)]
+        for key in ("base", "recipe", "smoke"):
+            if m.get(f"{key}_sha256") != ctx.inputs[key].sha256:
+                return [Problem("TASK-6", "model", f"the candidate was not trained from this {key}", fix)]
+        recipe = ctx.project.read_artifact(ctx.inputs["recipe"])
+        if recipe.get("method") == "grpo" and m.get("checkpoint") != recipe.get("budget_value"):
+            return [Problem("TASK-6", "model.checkpoint", "the checkpoint is not the last cut of the recipe's budget",
+                            fix)]
         try:
             d = _model_files(m, "model", "TASK-6", fix)
         except Refused as exc:
