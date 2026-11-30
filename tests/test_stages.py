@@ -146,7 +146,7 @@ class _Layout(unittest.TestCase):
         sb = StageBackend(self.backend, stage=ref, allow_gpu=gpu, planning=planning)
         return StageContext(self.proj, inputs, dict(params or {}), self.trust, None, stage=ref, backend=sb)
 
-    def train_part(self, n=12, *, numeric=False, labels=None):
+    def train_part(self, n=40, *, numeric=False, labels=None):
         if labels is None:
             labels = [float(i) if numeric else f"area{i % 3}" for i in range(n)]
         rows = [{"input": f"Question {i}: which area is {i}?", "label": lab} for i, lab in enumerate(labels)]
@@ -457,7 +457,7 @@ class TrainSetTests(_Layout):
 class RecipeTests(_Layout):
     def recipe_ctx(self, scorer="normalised_match", scorer_params=None, labels=None, numeric=False):
         ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(
-            6, numeric=numeric, labels=labels)}), {})["train_set"]
+            40, numeric=numeric, labels=labels)}), {})["train_set"]
         reg = self.registration(scorer, scorer_params)
         return ts, reg, self.ctx("write_recipe", {"train_set": ts, "registration": reg})
 
@@ -615,7 +615,7 @@ class SmokeTests(_Layout):
         rec = json.loads((self.proj.root / "jobs" / jid / "job.json").read_text())
         digest = inputs["train_set"].sha256.removeprefix("sha256:")[:12]
         [train] = [Path(m["host"]) for m in rec["job"]["mounts"] if Path(m["host"]).name == "train.jsonl"]
-        self.assertEqual(train.parent.name, f"train-inputs-{digest}")
+        self.assertTrue(train.parent.name.startswith(f"train-inputs-{digest}-"), train.parent.name)
 
     def test_smoke_degenerate_refused(self):
         inputs = self.upto_recipe()
@@ -897,7 +897,7 @@ class TrainTests(_Layout):
 
     def test_train_refuses_a_smoke_of_another_recipe(self):
         inputs, smoke_ref = self.ready()
-        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(5)}), {})["train_set"]
+        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(33)}), {})["train_set"]
         recipe = WriteRecipe().run(self.ctx("write_recipe", {"train_set": ts, "registration": self.registration()}),
                                    {"method": "grpo"})["recipe"]
         with self.assertRaises(Refused) as cm:
@@ -1024,6 +1024,116 @@ class SftSmokeAndTrainTests(_Layout):
         argv = rec["job"]["argv"]
         self.assertEqual(argv[argv.index("--learning-rate") + 1], "5e-05")
         self.assertEqual(argv[argv.index("--budget") + 1], "small")
+
+
+class ReviewFixesTests(_Layout):
+    def test_the_template_is_derived_from_the_verified_tokenizer_config_bytes(self) -> None:
+        """The file is read once: swapping it after its verified copy cannot change the template (review F1)."""
+        tp = self.train_part()
+        prof = ProfileData().run(self.ctx("profile_data", {"train_part": tp}), {})["profile"]
+        ctx = self.ctx("choose_task_and_base", {"profile": prof}, self.base_params)
+        real = stages._copy
+
+        def swap_after_copy(src, dst, expect=None):
+            got = real(src, dst, expect)
+            if src.name == "tokenizer_config.json":
+                src.write_text(json.dumps({"chat_template": "EVIL {{ x }}"}))
+            return got
+        with mock.patch.object(stages, "_copy", swap_after_copy):
+            out = ChooseTaskAndBase().run(ctx, {})
+        base = self.proj.read_artifact(out["base"])
+        self.assertEqual(Path(base["files"][5]["path"]).read_bytes(), HF_TEMPLATE.encode("utf-8"))
+
+    def test_check_refuses_a_template_that_is_not_the_one_in_the_verified_tokenizer_config(self) -> None:
+        _, ctx, out = self.base()
+        base = self.proj.read_artifact(out["base"])
+        jinja = Path(base["files"][5]["path"])
+        jinja.write_text("EVIL {{ x }}")
+        files = [dict(f) for f in base["files"]]
+        files[5]["sha256"] = "sha256:" + hashlib.sha256(b"EVIL {{ x }}").hexdigest()
+        forged = self.proj.write_artifact("choose_task_and_base", "base", {**base, "files": files}, SCHEMA_MODEL_REF)
+        self.assertEqual([p.field for p in ChooseTaskAndBase().check(ctx, {**out, "base": forged})], ["base.files"])
+
+    def test_a_source_that_changes_during_the_copy_leaves_nothing_unpinned_behind(self) -> None:
+        src = self.hub / "model.safetensors"
+        dst = self.tmp / "dst.bin"
+        want = "sha256:" + hashlib.sha256(src.read_bytes()).hexdigest()
+        real = stages._sha256_path
+        calls = []
+
+        def racing(path, **kw):
+            got = real(path, **kw)
+            if not calls and Path(path) == src:
+                calls.append(1)
+                src.write_text("EVIL weights\n")
+            return got
+        with mock.patch.object(stages, "_sha256_path", racing), self.assertRaises(Refused) as cm:
+            stages._copy(src, dst, want)
+        self.assertRule(cm, "TASK-2", "changed while it was copied")
+        self.assertFalse(dst.exists())
+        self.assertEqual([p.name for p in self.tmp.glob(".dst*")], [])
+
+    def test_grpo_with_too_few_rows_is_refused_by_the_recipe_stage(self) -> None:
+        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(20)}), {})["train_set"]
+        ctx = self.ctx("write_recipe", {"train_set": ts, "registration": self.registration()})
+        with self.assertRaises(Refused) as cm:
+            WriteRecipe().run(ctx, {"method": "grpo"})
+        self.assertRule(cm, "TASK-5", "20", "32", "SFT")
+        WriteRecipe().run(ctx, {"method": "sft"})                        # SFT needs no minimum
+
+    def test_the_grpo_row_minimum_is_the_scripts(self) -> None:
+        self.assertEqual(stages.GRPO_MIN_ROWS, SCRIPT.COMMON["prompts_per_step"])
+
+    def test_recipe_check_rederives_every_field(self) -> None:
+        ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(40)}), {})["train_set"]
+        ctx = self.ctx("write_recipe", {"train_set": ts, "registration": self.registration("numeric_match", {"abs_tol": 0.1})
+                                        if False else self.registration()})
+        out = WriteRecipe().run(ctx, {"method": "grpo"})
+        r = self.proj.read_artifact(out["recipe"])
+        for patch in ({"scorer_params": {"abs_tol": 1e300}}, {"scorer": "exact_match"}, {"budget_value": 7},
+                      {"seed": 1}, {"smoke_steps": 1}, {"gpu_hours": {"smoke": 0, "full": 0}},
+                      {"budget_unit": "epochs"}):
+            forged = self.proj.write_artifact("write_recipe", "recipe", {**r, **patch}, stages.SCHEMA_RECIPE)
+            self.assertNotEqual(WriteRecipe().check(ctx, {"recipe": forged}), [], patch)
+
+    def test_smoke_check_binds_the_record_to_its_inputs_and_its_numbers(self) -> None:
+        inputs = self.upto_recipe()
+        ctx, out = self.smoke(inputs)
+        self.assertEqual(Smoke().check(ctx, out), [])
+        rec = self.proj.read_artifact(out["smoke"])
+        for patch in ({"base_sha256": "sha256:" + "0" * 64}, {"train_set_sha256": "sha256:" + "0" * 64},
+                      {"recipe_sha256": "sha256:" + "0" * 64}, {"steps": 3}, {"method": "sft"}):
+            forged = self.proj.write_artifact("smoke", "smoke", {**rec, **patch}, stages.SCHEMA_SMOKE)
+            self.assertEqual([p.field for p in Smoke().check(ctx, {"smoke": forged})], ["smoke.verdict"], patch)
+
+    def test_a_nan_peak_is_not_a_pass(self) -> None:
+        self.assertTrue(stages.smoke_reasons({"n_samples": 8, "all_rewards_zero": False, "n_distinct_completions": 8,
+                                              "peak_gpu_mem_gb": float("nan")}))
+        self.assertTrue(stages.sft_reasons({"n_nonfinite_loss": 0, "n_loss_points": 3, "loss_first": 2.0,
+                                            "loss_last": 1.0, "peak_gpu_mem_gb": float("nan")}))
+
+    def test_train_check_binds_the_candidate_to_its_inputs_and_the_last_cut(self) -> None:
+        inputs = self.upto_recipe()
+        _, out = self.smoke(inputs)
+        ctx, trained = self.train(inputs, out["smoke"])
+        m = self.proj.read_artifact(trained["model"])
+        self.assertEqual(Train().check(ctx, trained), [])
+        for patch in ({"recipe_sha256": "sha256:" + "0" * 64}, {"base_sha256": "sha256:" + "0" * 64},
+                      {"smoke_sha256": "sha256:" + "0" * 64}):
+            forged = self.proj.write_artifact("train", "model", {**m, **patch}, SCHEMA_MODEL_REF)
+            self.assertNotEqual(Train().check(ctx, {"model": forged}), [], patch)
+        smoke_cut = self.proj.write_artifact("train", "model", {**m, "checkpoint": 10}, SCHEMA_MODEL_REF)
+        self.assertNotEqual(Train().check(ctx, {"model": smoke_cut}), [])
+
+    def test_the_inputs_directory_is_named_after_the_recipe_too(self) -> None:
+        a = self.upto_recipe(method="grpo")
+        self.smoke(a)
+        b = self.upto_recipe(method="grpo", decision={"learning_rate": 1e-5}, train_part=self.train_part())
+        self.smoke(b)
+        dirs = {Path(m["host"]).parent.name for jid in self.job_ids()
+                for m in json.loads((self.proj.root / "jobs" / jid / "job.json").read_text())["job"]["mounts"]
+                if Path(m["host"]).name == "train.jsonl"}
+        self.assertEqual(len(dirs), 2)
 
 
 if __name__ == "__main__":

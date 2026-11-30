@@ -140,6 +140,18 @@ class TrainScriptTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.resolve_settings(mod.parse_args(["--profile", "smoke", "--out", "/out", "--learning-rate", "0.5"]))
 
+    def test_dropped_rows_are_refused_not_silently_trained_without(self):
+        sft = importlib.util.spec_from_file_location("pack_train_sft2", SFT_SCRIPT)
+        mod = importlib.util.module_from_spec(sft)
+        sys.path.insert(0, str(PACKAGE))
+        self.addCleanup(sys.path.remove, str(PACKAGE))
+        sft.loader.exec_module(mod)
+        mod.check_no_rows_dropped(10, 10)
+        for kept in (9, 0):
+            with self.assertRaises(SystemExit) as ctx:
+                mod.check_no_rows_dropped(10, kept)
+            self.assertIn("max_length", str(ctx.exception))
+
     def test_load_rows_uses_prompt_and_keeps_labels_as_json(self):
         mod = load_script()
         tmp = Path(tempfile.mkdtemp())

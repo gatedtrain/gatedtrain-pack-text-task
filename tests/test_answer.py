@@ -67,6 +67,13 @@ class LabelOkTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertFalse(label_ok("numeric_match", label))
 
+    def test_a_huge_number_label_is_no_crash_and_edge_whitespace_is_refused(self) -> None:
+        self.assertFalse(label_ok("numeric_match", 10 ** 400))
+        for scorer in ("exact_match", "normalised_match"):
+            for label in (" 5", "5 ", "\t5", "5\u00a0"):
+                with self.subTest(scorer=scorer, label=label):
+                    self.assertFalse(label_ok(scorer, label))
+
     def test_unknown_scorer_is_refused(self) -> None:
         for scorer in ("set_f1", "field_f1", "gsm8k_answer", "", None, 3):
             with self.subTest(scorer=scorer):

@@ -99,7 +99,7 @@ def resolve_settings(args, n_rows: int) -> dict:
     batch = s["per_device_train_batch_size"] * s["gradient_accumulation_steps"]
     if n_rows < 1:
         raise SystemExit("no training rows")
-    steps_per_epoch = max(1, n_rows // batch)
+    steps_per_epoch = max(1, -(-n_rows // batch))               # the Trainer rounds up
     s["steps_per_epoch"] = steps_per_epoch
     s["total_steps"] = s.get("max_steps") or steps_per_epoch * s["num_train_epochs"]
     return s
@@ -148,6 +148,15 @@ def make_metrics_callback(path: Path):
                 common.append_jsonl(path, {"step": int(state.global_step), "loss": logs["loss"]})
 
     return MetricsCallback()
+
+
+def check_no_rows_dropped(n_rows: int, n_kept: int) -> None:
+    """TRL drops a row whose completion falls outside `max_length` (the whole completion is masked): refuse instead of
+    training silently on fewer rows."""
+    if n_kept != n_rows:
+        raise SystemExit(f"{n_rows - n_kept} of {n_rows} training rows were dropped by the tokenizer step (their "
+                         f"answer does not fit max_length {COMMON['max_length']} tokens after the input): shorten the "
+                         "inputs or use fewer, shorter rows")
 
 
 def format_check(trainer, rows: list[dict], out: Path) -> None:
@@ -212,6 +221,7 @@ def main(argv=None) -> int:
         callbacks=[common.make_memory_callback(out / "memory.jsonl"), make_metrics_callback(out / "metrics.jsonl"),
                    common.make_chmod_callback()],
     )
+    check_no_rows_dropped(len(rows), len(trainer.train_dataset))
     trainer.train()
     if args.profile == "smoke":
         format_check(trainer, rows, out)

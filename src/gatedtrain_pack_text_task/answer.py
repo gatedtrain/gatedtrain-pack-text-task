@@ -46,8 +46,8 @@ def extract(response: Any) -> str | None:
 
 def _clean_text(text: Any) -> bool:
     """A non-empty single-line string without the answer tags and without lone surrogates."""
-    if not isinstance(text, str) or not text.strip() or len(text) > MAX_LABEL_CHARS:
-        return False
+    if not isinstance(text, str) or not text.strip() or text != text.strip() or len(text) > MAX_LABEL_CHARS:
+        return False                            # edge whitespace: the extraction strips predictions, so it could never match
     if ANSWER_OPEN in text or ANSWER_CLOSE in text or any(c in text for c in _LINE_BREAKS):
         return False
     try:
@@ -58,7 +58,10 @@ def _clean_text(text: Any) -> bool:
 
 
 def _finite_number(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    try:
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    except OverflowError:                       # an integer too large for a float is no usable number
+        return False
 
 
 def label_ok(scorer: Any, label: Any) -> bool:
