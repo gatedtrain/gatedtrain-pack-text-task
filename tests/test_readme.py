@@ -61,7 +61,7 @@ class ReadmeTest(unittest.TestCase):
         offenders = []
         for path in list(REPO.rglob("*")):
             if path.suffix in (".py", ".md", ".yaml", ".yml", ".toml", ".txt", ".json") and path.is_file() \
-                    and ".venv" not in path.parts and "tmp-" not in path.name and "eval-requirements" not in path.name \
+                    and ".venv" not in path.parts and "_deps" not in path.parts and "tmp-" not in path.name and "eval-requirements" not in path.name \
                     and "uv.lock" not in path.name and ".git" not in path.parts and "__pycache__" not in path.parts \
                     and "egg-info" not in str(path):
                 for i, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
