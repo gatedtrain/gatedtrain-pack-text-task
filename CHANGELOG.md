@@ -6,3 +6,5 @@ First version: the generic text-task pack, derived from gatedtrain-pack-text-gsm
 the person at the metric checkpoint; GRPO and SFT; decision schemas (base, method, learning rate, budget) enumerated in
 each stage's plan; the base list as a lock file; a procedural demo task and a data check. Not yet run on a GPU.
 Known limits: README, "Known limits".
+
+Also: `gatedtrain-pack-text-task-gen --task mixed`, a harder generated task of four skills (README, "Demo tasks").
