@@ -90,12 +90,21 @@ procedurally generated demo task below). Entry points: scenario `text-task`; sta
 `task_choose_task_and_base`, `task_build_train_set`, `task_write_recipe`, `task_smoke`, `task_train`; adapters
 `text-task-grpo` and `text-task-sft`.
 
-## A demo task without licence questions
+## Demo tasks without licence questions
 
 `gatedtrain-pack-text-task-gen --rows 1600 --seed 1 --offset 1 --out data.jsonl` writes support-ticket routing rows
 (six areas) from word lists; all text is generated. Draws from different `--offset` blocks never share a row, so a pilot
 measurement of the base model, a GRPO run and an SFT run each get their own data and their own sealed set. A result on
-this data is **in-distribution generalisation over one fixed template family**, nothing about other text.
+this data is **in-distribution generalisation over one fixed template family**, nothing about other text. The routing
+task is easy: both methods reach 1.000 on it.
+
+`--task mixed` writes a harder task: four skills in equal shares, each with an exact answer: the total of an order
+(2 to 4 lines of quantity x price), the weekday a number of days after a given weekday, how many times an item appears
+in a list, and the highest-priority area a ticket mentions (the priority order is in the prompt). All rows, training and
+sealed alike, come from the same four skills and value ranges: the keeper splits a file at random, so nothing can be
+held out inside one project; the difficulty is the skills (a few steps of computation or a rule), not a shift of the
+distribution. Four blocks keep a pilot evaluation draw (`--offset 0`), the GRPO draw (`1`), the SFT draw (`2`) and a
+pilot training draw (`3`) apart; at most 2,500 rows per draw.
 
 ## Keeper modes: say which one produced a result
 
