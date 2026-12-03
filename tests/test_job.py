@@ -234,8 +234,8 @@ class JobTests(_Layout):
                           "/inputs/train_grpo.py", "/inputs/base-model"])
 
     def test_profile_values(self):
-        for method, table in (("grpo", (("smoke", 0.25, 3600), ("full", 1.5, 14400))),
-                              ("sft", (("smoke", 0.1, 3600), ("full", 0.5, 14400)))):
+        for method, table in (("grpo", (("smoke", 0.1, 3600), ("full", 0.5, 14400))),
+                              ("sft", (("smoke", 0.05, 3600), ("full", 0.2, 14400)))):
             for profile, est, limit in table:
                 j = self.job(profile, method=method)
                 self.assertEqual((j.profile, j.gpu_hours_est, j.time_limit_s), (profile, est, limit))
