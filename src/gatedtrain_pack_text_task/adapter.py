@@ -37,9 +37,10 @@ PACK = "text-task"                  # the name of this pack's `[packs.<name>]` t
 # pack's deprecated one is not carried over).
 RUNTIME = runtime_dir("", __file__, parents=0, pack=PACK)
 OUTPUT_ROOT = "{output_root}"
-# GPU-hours per method and profile: the registry rows and the jobs use these (estimates: the GRPO ones are the GSM8K
-# pack's; the SFT ones are not measured yet and are replaced by the first end-to-end record).
-GPU_H_ESTIMATE = {"grpo": {"smoke": 0.25, "full": 1.5}, "sft": {"smoke": 0.1, "full": 0.5}}
+# GPU-hours per method and profile: the registry rows and the jobs use these. Measured on one RTX 4090 in the end-to-end
+# runs (GRPO smoke + full 0.164, SFT smoke + full 0.035 on the tickets task) and the mixed
+# task's pilot (GRPO 7.6 s per step), with head room; the first versions (1.5 and 0.5 for the full profile) were not measured.
+GPU_H_ESTIMATE = {"grpo": {"smoke": 0.1, "full": 0.5}, "sft": {"smoke": 0.05, "full": 0.2}}
 
 # The recipe's 18 environment names (its runtime/README.md "Environment variable names"); none is a credential.
 ENV_NAMES = ("DO_NOT_TRACK", "FLASHINFER_WORKSPACE_BASE", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "MASTER_ADDR",
