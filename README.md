@@ -6,8 +6,10 @@ through the AI-native pipeline on one GPU: your rows `{"input": ..., "label": ..
 scores the base and the new model on the sealed items and signs a report (PASS, FAIL or INCONCLUSIVE).
 
 Status: version 0.1.0 is **in development**. Everything here is tested on the CPU with fakes (the pack's tests include
-GRPO and SFT end to end through gatedtrain's test keeper). The training scripts have **not been run on a GPU yet**; the
-first GPU run is the release gate, and its record will be linked here.
+GRPO and SFT end to end through gatedtrain's test keeper). The training scripts have also been run end to end on one
+GPU (an RTX 4090, a same-user keeper, one run per method and task, base model Qwen3-0.6B): on the generated ticket
+routing task both methods passed the gate and reached 1.000, and on the harder `mixed` task both passed with different
+scores (see "Choosing the method"). The pack has no default method: the person or the agent chooses.
 
 It is derived from [gatedtrain-pack-text-gsm8k](https://github.com/gatedtrain/gatedtrain-pack-text-gsm8k), which stays
 as it is (its task, scorer and published evidence are GSM8K's).
@@ -57,7 +59,7 @@ values, and anything else is refused (rule TASK-3) before anything runs:
 | Stage | Choice | Values |
 |---|---|---|
 | `choose_task_and_base` | `base` | the bases the owner enabled in `bases.lock.json` (today only `qwen3-0.6b`, the only default) |
-| `write_recipe` | `method` | `grpo` or `sft`; **required** (there is no default method in development) |
+| `write_recipe` | `method` | `grpo` or `sft`; **required**: the pack has no default method (see "Choosing the method") |
 | `write_recipe` | `learning_rate` | GRPO: 2e-6, 5e-6 (default), 1e-5; SFT: 1e-5, 2e-5 (default), 5e-5 |
 | `write_recipe` | `budget` | `small` or `standard` (default): GRPO 50 or 100 steps; SFT 1 or 3 epochs |
 
@@ -69,6 +71,41 @@ provenance); the pack never downloads anything.
 GRPO needs a base that already answers right some of the time and at least 32 training rows per step; SFT fits a new
 output format with few rows. The smoke run judges GRPO by rewards and varied completions, SFT by a finite, falling loss,
 and both by peak GPU memory.
+
+## Choosing the method
+
+There is **no default method**, by decision: a `write_recipe` decision without `method` is refused (TASK-3) with a message
+that names both options and the trade-off below, and the stage's `plan` shows the same note. The one comparison measured
+so far, on the `mixed` task (four skills, 399 sealed items per project, `normalised_match`, margin 0, base Qwen3-0.6B,
+the `standard` budget of each method):
+
+| | GRPO | SFT |
+|---|---|---|
+| Base score | 0.2206 | 0.2055 |
+| Candidate score | 0.9123 | 0.5288 |
+| Effect (candidate minus base) | +0.6917, 95.25% interval [0.6391, 0.7419] | +0.3233, 95.25% interval [0.2732, 0.3734] |
+| Gate | PASS | PASS |
+| Budget | 100 optimizer steps, lr 5e-6 | 3 epochs, lr 2e-5 |
+| GPU time (jobs plus the keeper's sealed evaluation) | about 0.77 GPU-h | about 0.09 GPU-h |
+
+GRPO scored 0.38 higher on this task and used about 8 times the GPU time. Read it with these limits; it does not say
+which method is better in general:
+
+- **One run per method**, one seed, one base model, one learning rate each (taken from the pack's grid, not tuned).
+- **SFT trains the final answer directly** (the label inside `<answer>` tags), while GRPO is rewarded for the answer it
+  computes, so on items where the answer has to be worked out the SFT recipe leaves more on the table; a different SFT
+  recipe (for example with worked steps in the training text) was not tried.
+- **Different draws**: each project drew its own data and has its own sealed set (the bases differ: 0.2206 and 0.2055), so
+  this compares two independent projects, not a paired test on the same items.
+- **Different budgets**: 100 optimizer steps against 3 epochs are not the same amount of training.
+- **In-distribution**: training and sealed items come from the same generator and the same four skills; the result says
+  nothing about other text. On the easier ticket routing task both methods reached 1.000, so it does not separate them.
+- **Same-user keeper**: the procedure was followed, but the sealed data was not protected from the owner's account.
+- GPU times are those of one RTX 4090 and include the sealed evaluation; the GRPO sealed evaluation alone took about 20
+  minutes against about 2 minutes for SFT.
+
+A person who wants the cheaper run or a data set where the answer is a short label can start with `sft`; one whose
+labels need computation may prefer `grpo` and budget for it. Both are choices, not recommendations of the pack.
 
 ## Install and host steps (yours; the pack changes nothing on the host)
 
@@ -116,12 +153,12 @@ result and must be described as that.
 
 ## Known limits (0.1.0)
 
-- Not run on a GPU yet (see Status); the SFT script and the GRPO changes are checked by fakes and dry runs only.
+- One GPU type and one base model; each method was run once per task (see "Choosing the method" for what that means).
 - Two scorers' families only (text and numbers); one base model; greedy decoding by default, as the GSM8K pack.
 - The keeper's records hold the extracted answer, not the model's full output, and the gate's AN-26 determinism check
   compares extracted answers.
 - `runtime/uv.lock` is the GSM8K pack's lock verbatim and still lists `math-verify`, which these scripts do not use.
-- The default method is chosen only after both end-to-end runs have passed.
+- There is no default method; the choice is the person's or the agent's.
 
 ## License
 

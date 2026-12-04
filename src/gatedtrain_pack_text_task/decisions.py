@@ -41,6 +41,7 @@ class Field:
 
     values: tuple
     default: Any = REQUIRED
+    note: str = ""                       # shown in the plan and in the refusal of a missing required choice
 
     def __post_init__(self) -> None:
         if not self.values or len(set(map(_key, self.values))) != len(self.values):
@@ -72,7 +73,8 @@ def _shown(value: Any) -> str:
 def describe(schema: Schema) -> dict:
     """The schema as the JSON a `plan` shows: `{field: {type, values, default, required}}`, in schema order."""
     return {name: {"type": "enum", "values": list(f.values), "default": None if f.default is REQUIRED else f.default,
-                   "required": f.default is REQUIRED} for name, f in schema.items()}
+                   "required": f.default is REQUIRED, **({"note": f.note} if f.note else {})}
+            for name, f in schema.items()}
 
 
 def validate(decision: Any, schema: Schema, *, rule: str = "TASK-3") -> dict:
@@ -91,7 +93,7 @@ def validate(decision: Any, schema: Schema, *, rule: str = "TASK-3") -> dict:
     for name, field in schema.items():
         if name not in given:
             if field.default is REQUIRED:
-                raise _refuse(f"decision.{name}", f"the choice {name} is required",
+                raise _refuse(f"decision.{name}", f"the choice {name} is required" + (f": {field.note}" if field.note else ""),
                               f"set {name} to one of: {', '.join(map(repr, field.values))}", rule)
             out[name] = field.default
             continue
