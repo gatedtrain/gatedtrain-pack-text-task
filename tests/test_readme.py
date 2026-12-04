@@ -38,6 +38,17 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn("`qwen3-0.6b`", TEXT)
         self.assertIs(stages.DEFAULT_METHOD, decisions.REQUIRED)
 
+    def test_no_default_method_and_the_comparison_with_its_caveats(self) -> None:
+        """The README states the deliberate decision, the measured table and every caveat; no stronger claim."""
+        self.assertIn("no default method", TEXT)
+        self.assertNotIn("chosen only after both end-to-end runs", TEXT)
+        for number in ("0.2206", "0.9123", "+0.6917", "0.2055", "0.5288", "+0.3233"):
+            self.assertIn(number, TEXT)
+        low = FLAT.lower()
+        for caveat in ("one run per method", "different draws", "trains the final answer directly", "in-distribution",
+                       "same-user keeper", "about 8 times", "100 optimizer steps"):
+            self.assertIn(caveat, low)
+
     def test_the_metric_is_not_the_agents(self) -> None:
         self.assertIn("**not** the agent's", TEXT)
         self.assertIn("--scorer NAME", TEXT)
@@ -47,9 +58,12 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn("consistency result", FLAT)
         self.assertIn("in-distribution generalisation", FLAT)
 
-    def test_says_it_has_not_run_on_a_gpu(self) -> None:
-        self.assertRegex(FLAT, r"have \*\*not been run on a GPU yet\*\*")
+    def test_states_what_was_run_on_a_gpu_and_what_was_not(self) -> None:
+        """The status says what the GPU runs were (one per method and task, same-user keeper), not more."""
         self.assertIn("in development", TEXT)
+        self.assertRegex(FLAT, r"run end to end on one\s+GPU")
+        self.assertNotIn("not been run on a GPU", FLAT)
+        self.assertIn("one run per method and task", FLAT)
 
     def test_states_the_known_limits(self) -> None:
         for needle in ("extracted answer, not the model's full output", "math-verify", "AN-26"):

@@ -487,14 +487,22 @@ class RecipeTests(_Layout):
                          "sha256:" + hashlib.sha256(job.SCRIPTS["grpo"].read_bytes()).hexdigest())
         self.assertEqual(WriteRecipe().check(ctx, out), [])
 
-    def test_no_default_method_in_development(self):
-        """Owner decision Q-M1-2: a missing method is a refusal until both end-to-end runs have passed."""
+    def test_no_default_method_is_a_deliberate_decision(self):
+        """Owner decision (2026-12): the pack has no default method; a missing one is refused, and the message names both
+        options and the trade-off so the person or agent can choose."""
         self.assertIs(stages.DEFAULT_METHOD, decisions.REQUIRED)
         _, _, ctx = self.recipe_ctx()
         for decision in ({}, None, {"budget": "small"}):
             with self.assertRaises(Refused) as cm:
                 WriteRecipe().run(ctx, decision)
-            self.assertRule(cm, "TASK-3", "method")
+            self.assertRule(cm, "TASK-3", "method", "no default method", "grpo", "sft", "GPU time", "choose")
+
+    def test_the_plan_shows_the_tradeoff_with_the_required_method(self):
+        schema = stages.recipe_schema()
+        self.assertTrue(schema["method"]["required"])
+        self.assertIsNone(schema["method"]["default"])
+        self.assertEqual(schema["method"]["values"], ["grpo", "sft"])
+        self.assertIn("GPU time", schema["method"]["note"])
 
     def test_decisions_outside_the_grids_are_refused_before_anything_is_written(self):
         _, _, ctx = self.recipe_ctx()
@@ -558,7 +566,7 @@ class RecipeTests(_Layout):
         prop = WriteRecipe().plan(ctx)
         schema = prop.choices["decision_schema"]
         self.assertEqual(schema["method"], {"type": "enum", "values": ["grpo", "sft"], "default": None,
-                                            "required": True})
+                                            "required": True, "note": stages.METHOD_NOTE})
         self.assertEqual(schema["per_method"]["sft"]["learning_rate"]["values"], [1e-5, 2e-5, 5e-5])
         self.assertEqual(schema["per_method"]["grpo"]["budget"]["values"], ["small", "standard"])
         self.assertEqual((prop.choices["scorer"], prop.choices["scorer_params"]), ("normalised_match", {}))

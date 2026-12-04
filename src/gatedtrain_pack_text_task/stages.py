@@ -63,8 +63,13 @@ DECODINGS = {"greedy": (GREEDY_SAMPLER, GREEDY_SEEDS), "sampled": (SAMPLED_SAMPL
 TRAINING_SEED = 42                      # the scripts' COMMON["seed"]
 GRPO_MIN_ROWS = 32                      # train_grpo.py COMMON["prompts_per_step"]: a step needs that many prompts
 JOB_POLL_S = 30.0
-# Owner decision Q-M1-2 (2026-11-29): no default method in development; the released pack defaults to SFT only after
-# both end-to-end runs (GRPO and SFT) have passed. REQUIRED makes a missing `method` a refusal.
+# The pack has no default method, by the owner's decision (2026-12): the person or agent chooses, a missing `method` is a
+# refusal that states the two options and what is known about their cost and score (README, "Choosing the method").
+METHOD_NOTE = ("there is no default method, choose one: grpo (reinforcement learning with a reward for the computed "
+               "answer; about 8 times the GPU time of sft in the one hard-task comparison measured, which scored 0.9123 "
+               "against sft's 0.5288) or sft (fine-tuning on the final answers; a fraction of the GPU time, but it "
+               "trains the answer directly and left more on the table where the answer has to be worked out). One run "
+               "per method on one task: see the README for the numbers and their limits")
 DEFAULT_METHOD: Any = REQUIRED
 # The defaults of the other recipe choices, per method (members of the grids in job.py).
 RECIPE_DEFAULTS = {"grpo": {"learning_rate": 5.0e-6, "budget": "standard"},
@@ -114,7 +119,7 @@ def method_schema(method: str) -> dict[str, Field]:
 
 def recipe_schema() -> dict[str, Any]:
     """What `task_write_recipe` shows in its plan: the method choice and the settings of each method."""
-    return {"method": decisions.describe({"method": Field(job_mod.METHODS, DEFAULT_METHOD)})["method"],
+    return {"method": decisions.describe({"method": Field(job_mod.METHODS, DEFAULT_METHOD, METHOD_NOTE)})["method"],
             "per_method": {m: decisions.describe(method_schema(m)) for m in job_mod.METHODS}}
 
 
@@ -126,7 +131,7 @@ def recipe_decision(decision: Any) -> dict:
     if not isinstance(decision, Mapping):
         return decisions.validate(decision, {})
     method = decisions.validate({k: v for k, v in decision.items() if k == "method"},
-                                {"method": Field(job_mod.METHODS, DEFAULT_METHOD)})["method"]
+                                {"method": Field(job_mod.METHODS, DEFAULT_METHOD, METHOD_NOTE)})["method"]
     rest = {k: v for k, v in decision.items() if k != "method"}
     return {"method": method, **decisions.validate(rest, method_schema(method))}
 
