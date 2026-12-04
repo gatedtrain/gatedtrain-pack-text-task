@@ -5,7 +5,7 @@ through the AI-native pipeline on one GPU: your rows `{"input": ..., "label": ..
 (held by the keeper) and a training part, a model is trained on the training part with **GRPO or SFT**, and the keeper
 scores the base and the new model on the sealed items and signs a report (PASS, FAIL or INCONCLUSIVE).
 
-Status: version 0.1.0 is **in development**. Everything here is tested on the CPU with fakes (the pack's tests include
+Status: version 0.1.0. Everything here is tested on the CPU with fakes (the pack's tests include
 GRPO and SFT end to end through gatedtrain's test keeper). The training scripts have also been run end to end on one
 GPU (an RTX 4090, a same-user keeper, one run per method and task, base model Qwen3-0.6B): on the generated ticket
 routing task both methods passed the gate and reached 1.000, and on the harder `mixed` task both passed with different
