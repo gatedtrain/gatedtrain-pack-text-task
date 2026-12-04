@@ -33,7 +33,7 @@ class ReadmeTest(unittest.TestCase):
             self.assertIn(f"{lr:g}".replace("e-0", "e-"), TEXT.replace("e-06", "e-6").replace("e-05", "e-5"), lr)
         for budget in job.BUDGET_NAMES:
             self.assertIn(f"`{budget}`", TEXT)
-        self.assertIn("**required**", TEXT)                           # no default method in development
+        self.assertIn("**required**", TEXT)                           # no default method
         self.assertEqual(decisions.enabled_base_ids(), ("qwen3-0.6b",))
         self.assertIn("`qwen3-0.6b`", TEXT)
         self.assertIs(stages.DEFAULT_METHOD, decisions.REQUIRED)
@@ -60,7 +60,7 @@ class ReadmeTest(unittest.TestCase):
 
     def test_states_what_was_run_on_a_gpu_and_what_was_not(self) -> None:
         """The status says what the GPU runs were (one per method and task, same-user keeper), not more."""
-        self.assertIn("in development", TEXT)
+        self.assertIn("Status: version 0.1.0.", TEXT)
         self.assertRegex(FLAT, r"run end to end on one\s+GPU")
         self.assertNotIn("not been run on a GPU", FLAT)
         self.assertIn("one run per method and task", FLAT)
