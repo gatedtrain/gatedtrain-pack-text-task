@@ -1081,6 +1081,17 @@ class ReviewFixesTests(_Layout):
         self.assertFalse(dst.exists())
         self.assertEqual([p.name for p in self.tmp.glob(".dst*")], [])
 
+    def test_a_directory_in_place_of_a_file_is_refused_not_raised(self) -> None:
+        d = self.tmp / "looks_like_a_file"
+        d.mkdir()
+        self.assertIsNone(stages._sha256_path(d))                       # not a regular file: None, never an exception
+        self.assertIsNone(stages._sha256_path(d, follow=False))
+        dst = self.tmp / "dst.bin"
+        with self.assertRaises(Refused) as cm:
+            stages._copy(d, dst)
+        self.assertRule(cm, "TASK-2", "looks_like_a_file", "not a regular file")
+        self.assertFalse(dst.exists())
+
     def test_grpo_with_too_few_rows_is_refused_by_the_recipe_stage(self) -> None:
         ts = BuildTrainSet().run(self.ctx("build_train_set", {"train_part": self.train_part(20)}), {})["train_set"]
         ctx = self.ctx("write_recipe", {"train_set": ts, "registration": self.registration()})

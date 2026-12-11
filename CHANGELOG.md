@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Fixed: a directory (or other non-regular path) where a base-model file is expected is now refused with the TASK-2 message
+"<name> is not a regular file" instead of raising `IsADirectoryError` from `_sha256_path`.
+
 ## 0.1.0
 
 First version: the generic text-task pack, derived from gatedtrain-pack-text-gsm8k 0.3.2. A library scorer chosen by

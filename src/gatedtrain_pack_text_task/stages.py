@@ -227,9 +227,10 @@ def _read(ctx: StageContext, name: str, rule: str) -> dict:
 def _sha256_path(path: Path | str, *, follow: bool = True) -> str | None:
     """`sha256:<hex>` of a regular file, None when what the open finds is not one (or, unless `follow`, a link)."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):        # before fdopen: fdopen of a directory descriptor raises
+        os.close(fd)
+        return None
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
         h = hashlib.sha256()
         for chunk in iter(lambda: f.read(_CHUNK), b""):
             h.update(chunk)
