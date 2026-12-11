@@ -109,28 +109,95 @@ labels need computation may prefer `grpo` and budget for it. Both are choices, n
 
 ## Install and host steps (yours; the pack changes nothing on the host)
 
+The pack is **not on PyPI** (`pip install gatedtrain-pack-text-task` finds nothing). Install it from this repository at
+its release tag, into a virtual environment, together with `gatedtrain` (pulled from PyPI by the pack's own
+dependency). It needs Python 3.12 or 3.13 and `git` must be installed, because pip runs it:
+
 ```sh
-pip install gatedtrain-pack-text-task
+python3.12 -m venv .venv                      # or python3.13
+. .venv/bin/activate
+python -m pip install "gatedtrain-pack-text-task @ git+https://github.com/gatedtrain/gatedtrain-pack-text-task@v0.1.0"
+python -m pip show gatedtrain-pack-text-task  # the installed version
 gatedtrain setup check
 ```
 
+On stock Ubuntu or Debian `python3.12 -m venv` can fail with "ensurepip is not available": an administrator installs
+`python3.12-venv` once (`sudo apt install python3.12-venv`), then `rm -rf .venv` and the command again. Without an
+administrator, use uv: `uv venv --python 3.12 .venv`, activate it, and install the same line with `uv pip install`
+(`uv venv` makes an environment without pip, so a bare `pip` there is the system's and is refused). The
+[gatedtrain README](https://github.com/gatedtrain/gatedtrain#install) explains both. To drive a project with an agent,
+install `gatedtrain-agent` into the same environment with the line in its own README (it is not on PyPI either).
+
 You need: a rootless Docker for your user and a GPU of about 24 GB (`gatedtrain setup check` names each prerequisite and
-who fixes it); the CUDA image the pack names in `job.py` (`IMAGE`, pinned by digest) in your daemon; the runtime venv
-built from `runtime/uv.lock`; the keeper's eval venv from `eval-requirements.txt`; the base model downloaded at the
-commit in `bases.lock.json` (the pack checks every file against the lock's hashes). The text in `job.py` shows the venv
-build command; the host file's `[packs.text-task] runtime_dir` points at the runtime directory. Where your gatedtrain
-has it, `gatedtrain setup guide --pack text-task --base-dir qwen3-0.6b=<dir> --image <ref>` prints the next steps and
-this pack's `pipeline.yaml` with what it can discover filled in.
+who fixes it); `uv` and the Hugging Face client `hf` (`python -m pip install uv huggingface_hub` puts both in your
+environment); the CUDA image the pack names in `job.py` (`IMAGE`, pinned by digest) in your daemon; the runtime venv
+built from `runtime/uv.lock`; the keeper's eval venv from `eval-requirements.txt` (`gatedtrain setup eval-tree`, which
+needs `uv`); the base model downloaded at the commit in `bases.lock.json` (next section; the pack checks every file
+against the lock's hashes). The text in `job.py` shows the venv build command (`python -c "from gatedtrain_pack_text_task
+import job; print(job.BUILD)"` prints it); the host file's `[packs.text-task] runtime_dir` points at the runtime
+directory. Print the image reference with `python -c "from gatedtrain_pack_text_task import job; print(job.IMAGE)"`.
+Count on tens of gigabytes of disk (an estimate, not a measurement): the CUDA image, the runtime venv with PyTorch and
+the eval tree with vLLM are large; the model itself is 1.5 GB. Where your gatedtrain has it (0.8.1 and later),
+`gatedtrain setup guide --pack text-task --base-dir qwen3-0.6b=<dir> --image <ref>` prints the next steps and this
+pack's `pipeline.yaml` with what it can discover filled in.
 
 Console scripts: `gatedtrain-pack-text-task-check` (check your data) and `gatedtrain-pack-text-task-gen` (the
 procedurally generated demo task below). Entry points: scenario `text-task`; stages `task_profile_data`,
 `task_choose_task_and_base`, `task_build_train_set`, `task_write_recipe`, `task_smoke`, `task_train`; adapters
 `text-task-grpo` and `text-task-sft`.
 
+## Download the base model
+
+The pack never downloads anything, and no package here installs a downloader: you fetch the base model yourself, once,
+with the Hugging Face client `hf` (from `huggingface_hub`, see above). It needs network access to the Hugging Face hub
+and about 1.5 GB of disk (`model.safetensors` is 1,503,300,328 bytes). The repository and the commit are the pack's pin
+in `bases.lock.json`; the first line below reads the commit from it, so the command never goes stale. Download only the
+five files the lock lists:
+
+```sh
+REV=$(python -c "from gatedtrain_pack_text_task import decisions; print(decisions.load_bases()['qwen3-0.6b'].commit)")
+hf download Qwen/Qwen3-0.6B config.json generation_config.json model.safetensors tokenizer.json tokenizer_config.json \
+    --revision "$REV" --local-dir Qwen3-0.6B
+```
+
+The directory `Qwen3-0.6B` is what you pass as `--base-dir qwen3-0.6b=<absolute path>` to `gatedtrain setup guide` (the
+pack wants an absolute path). `hf` also writes a small `.cache` folder inside it; the pack ignores it. Every file is
+checked against the lock's SHA-256 hashes when the base is chosen, so a wrong commit or a partial download is refused
+with the name of the file. (The download itself was not run in the dry run that found this gap: the command's options
+were checked against `hf download --help` of `huggingface_hub` 2.7.0; the first real download is the test.)
+
+## The order of the steps
+
+1. Install (above) and run `gatedtrain setup check`; fix what it names.
+2. **Download the base model** (previous section).
+3. Pull the image, build the runtime venv and the keeper's eval tree, start the keeper (the sudo-free quickstart of
+   gatedtrain, "Set up the keeper"; `gatedtrain setup keeper` takes `--inference-image` and `--eval-tree`).
+4. Make your data: `gatedtrain-pack-text-task-gen ...` (below) or your own file, and check it with
+   `gatedtrain-pack-text-task-check data.jsonl`.
+5. Run `gatedtrain setup guide --pack text-task --base-dir qwen3-0.6b=<absolute path> --image <ref>`, and save the pipeline
+   file: the guide has no `--out`, the file is the end of its output after the line `pipeline.yaml (save this text...`:
+
+   ```sh
+   gatedtrain setup guide --pack text-task --base-dir qwen3-0.6b=<absolute path> --image <ref> > guide.txt
+   sed '1,/^pipeline.yaml (save this text/d' guide.txt > pipeline.yaml
+   ```
+
+   Set `runtime_dir` in the host file's `[packs.text-task]` table and rerun the guide until no value you need is
+   `null`.
+6. Only then create the project: `gatedtrain-agent do ROOT --goal "..." --data data.jsonl --pipeline pipeline.yaml
+   --keeper SOCKET --scorer normalised_match --margin 0 --decisions decisions.json` (the agent's README shows the
+   decisions file; the method is required).
+
+**A project created before step 2 is dead.** `project create` keeps a copy of the pipeline file and its hash. With
+`base_model_dirs` still `null`, the stage `choose_task_and_base` refuses (TASK-2, with a clear message), and the project
+cannot be repaired: editing the pipeline file inside it is refused as AN-5 ("changed after the project was created").
+The only way on is a **new project**, in a new empty directory, from the finished file. So download the base model
+before you create the project, and run the guide after the download.
+
 ## Demo tasks without licence questions
 
 `gatedtrain-pack-text-task-gen --rows 1600 --seed 1 --offset 1 --out data.jsonl` writes support-ticket routing rows
-(six areas) from word lists; all text is generated. Draws from different `--offset` blocks never share a row, so a pilot
+(six areas) from word lists; all text is generated. `--offset` 0 to 3 are the only blocks: 4 and above are refused. Draws from different `--offset` blocks never share a row, so a pilot
 measurement of the base model, a GRPO run and an SFT run each get their own data and their own sealed set. A result on
 this data is **in-distribution generalisation over one fixed template family**, nothing about other text. The routing
 task is easy: both methods reach 1.000 on it.
