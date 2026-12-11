@@ -5,6 +5,12 @@
 Fixed: a directory (or other non-regular path) where a base-model file is expected is now refused with the TASK-2 message
 "<name> is not a regular file" instead of raising `IsADirectoryError` from `_sha256_path`.
 
+Documentation (README): the install line is the git tag (the pack is not on PyPI; the old `pip install
+gatedtrain-pack-text-task` line failed), with the virtual-environment steps, the Python versions and `git` as a
+prerequisite; `uv` and `hf` in the list of what you need; a section "Download the base model" (tool, command, files,
+1.5 GB); a section "The order of the steps" with the warning that a project created before the model download is dead
+(AN-5); how to save the guide's pipeline file; the generator's `--offset` range (0 to 3). Tests: `tests/test_readme.py`.
+
 ## 0.1.0
 
 First version: the generic text-task pack, derived from gatedtrain-pack-text-gsm8k 0.3.2. A library scorer chosen by
